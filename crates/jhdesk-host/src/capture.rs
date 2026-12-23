@@ -1,8 +1,65 @@
 #![forbid(unsafe_code)]
 
+use std::sync::{Arc, Mutex};
+
 use jhdesk_core::protocol::DisplayInfo;
 
 use crate::HostError;
+
+#[derive(Debug, Default)]
+struct LatestFrameInner {
+    latest: Option<RawVideoFrame>,
+    closed: bool,
+}
+
+/// Bounded single-slot frame handoff keeping only the newest captured frame so
+/// capture-to-encode latency stays at most 1 frame and closed consumers skip copies.
+#[derive(Debug, Clone, Default)]
+pub struct LatestFrameSlot {
+    inner: Arc<Mutex<LatestFrameInner>>,
+}
+
+impl LatestFrameSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| !guard.closed)
+            .unwrap_or(false)
+    }
+
+    pub fn publish(&self, frame: RawVideoFrame) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if guard.closed {
+            return false;
+        }
+        guard.latest = Some(frame);
+        true
+    }
+
+    pub fn take_latest(&self) -> Result<Option<RawVideoFrame>, HostError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| HostError::Capture("capture frame slot mutex poisoned".into()))?;
+        if guard.closed && guard.latest.is_none() {
+            return Err(HostError::Capture("capture stream disconnected".into()));
+        }
+        Ok(guard.latest.take())
+    }
+
+    pub fn close(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.closed = true;
+            guard.latest = None;
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoFrameData {
@@ -180,8 +237,6 @@ impl CaptureSource for SyntheticCaptureSource {
 
 #[cfg(target_os = "macos")]
 mod macos_capture {
-    use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-
     use jhdesk_core::protocol::DisplayInfo;
     use screencapturekit::cm::{CMSampleBuffer, CMSampleBufferExt, CMTime};
     use screencapturekit::shareable_content::{SCDisplay, SCShareableContent};
@@ -194,12 +249,15 @@ mod macos_capture {
     use crate::macos::videotoolbox::copy_pixel_buffer_frame;
     use crate::HostError;
 
-    use super::{resolve_reconfiguration, CaptureSource, DisplayReconfigOutcome, RawVideoFrame};
+    use super::{
+        resolve_reconfiguration, CaptureSource, DisplayReconfigOutcome, LatestFrameSlot,
+        RawVideoFrame,
+    };
 
-    const CAPTURE_QUEUE_CAPACITY: usize = 3;
+    const CAPTURE_QUEUE_DEPTH: u32 = 2;
 
     struct FrameChannelHandler {
-        tx: SyncSender<RawVideoFrame>,
+        slot: LatestFrameSlot,
     }
 
     impl SCStreamOutputTrait for FrameChannelHandler {
@@ -208,7 +266,7 @@ mod macos_capture {
             sample_buffer: CMSampleBuffer,
             of_type: SCStreamOutputType,
         ) {
-            if !matches!(of_type, SCStreamOutputType::Screen) {
+            if !matches!(of_type, SCStreamOutputType::Screen) || !self.slot.is_open() {
                 return;
             }
             if let Some(pixel_buffer) = sample_buffer.pixel_buffer() {
@@ -219,8 +277,8 @@ mod macos_capture {
                     .map(|s| (s * 1_000_000.0) as i64)
                     .unwrap_or(0);
                 if let Ok(frame) = copy_pixel_buffer_frame(&pixel_buffer, pts_us) {
-                    // Non-blocking send so ScreenCaptureKit's dispatch queue never stalls.
-                    let _ = self.tx.try_send(frame);
+                    // Overwrites any unread older frame so latency stays bounded to <= 1 frame.
+                    let _ = self.slot.publish(frame);
                 }
             }
         }
@@ -268,7 +326,7 @@ mod macos_capture {
         active_display_id: Option<u32>,
         target_fps: u32,
         stream: Option<SCStream>,
-        frame_rx: Option<Receiver<RawVideoFrame>>,
+        frame_slot: Option<LatestFrameSlot>,
     }
 
     impl MacOsCaptureSource {
@@ -277,7 +335,7 @@ mod macos_capture {
                 active_display_id: None,
                 target_fps: 60,
                 stream: None,
-                frame_rx: None,
+                frame_slot: None,
             }
         }
 
@@ -307,10 +365,12 @@ mod macos_capture {
         }
 
         pub fn stop_capture(&mut self) {
+            if let Some(slot) = self.frame_slot.take() {
+                slot.close();
+            }
             if let Some(stream) = self.stream.take() {
                 let _ = stream.stop_capture();
             }
-            self.frame_rx = None;
         }
 
         fn start_stream_for_display(
@@ -344,24 +404,31 @@ mod macos_capture {
                 .with_height(pixel_height)
                 .with_pixel_format(PixelFormat::BGRA)
                 .with_shows_cursor(true)
-                .with_queue_depth(CAPTURE_QUEUE_CAPACITY as u32)
+                .with_queue_depth(CAPTURE_QUEUE_DEPTH)
                 .with_minimum_frame_interval(&min_interval);
 
             self.stop_capture();
 
-            let (tx, rx) = mpsc::sync_channel(CAPTURE_QUEUE_CAPACITY);
+            let slot = LatestFrameSlot::new();
             let mut stream = SCStream::new(&filter, &config)
                 .map_err(|err| HostError::Capture(format!("SCStream::new failed: {err}")))?;
-            stream
-                .add_output_handler(FrameChannelHandler { tx }, SCStreamOutputType::Screen)
-                .map_err(|err| HostError::Capture(format!("add_output_handler failed: {err}")))?;
-            stream
-                .start_capture()
-                .map_err(|err| HostError::Capture(format!("start_capture failed: {err}")))?;
+            if let Err(err) = stream.add_output_handler(
+                FrameChannelHandler { slot: slot.clone() },
+                SCStreamOutputType::Screen,
+            ) {
+                slot.close();
+                return Err(HostError::Capture(format!(
+                    "add_output_handler failed: {err}"
+                )));
+            }
+            if let Err(err) = stream.start_capture() {
+                slot.close();
+                return Err(HostError::Capture(format!("start_capture failed: {err}")));
+            }
 
             self.active_display_id = Some(display_id);
             self.stream = Some(stream);
-            self.frame_rx = Some(rx);
+            self.frame_slot = Some(slot);
             Ok(())
         }
     }
@@ -412,16 +479,10 @@ mod macos_capture {
         }
 
         fn next_frame(&mut self) -> Result<Option<RawVideoFrame>, HostError> {
-            let Some(rx) = self.frame_rx.as_ref() else {
+            let Some(slot) = self.frame_slot.as_ref() else {
                 return Ok(None);
             };
-            match rx.try_recv() {
-                Ok(frame) => Ok(Some(frame)),
-                Err(TryRecvError::Empty) => Ok(None),
-                Err(TryRecvError::Disconnected) => {
-                    Err(HostError::Capture("capture stream disconnected".into()))
-                }
-            }
+            slot.take_latest()
         }
 
         fn handle_reconfiguration(&mut self) -> Result<DisplayReconfigOutcome, HostError> {

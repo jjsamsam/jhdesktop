@@ -1,9 +1,11 @@
 use jhdesk_core::protocol::DisplayInfo;
 use jhdesk_host::capture::{
-    CaptureSource, DisplayReconfigOutcome, RawVideoFrame, SyntheticCaptureSource, VideoFrameData,
+    CaptureSource, DisplayReconfigOutcome, LatestFrameSlot, RawVideoFrame, SyntheticCaptureSource,
+    VideoFrameData,
 };
 use jhdesk_host::encoder::{
-    length_prefixed_to_annex_b, EncodedFrame, PassthroughTestEncoder, VideoCodec, VideoEncoder,
+    length_prefixed_to_annex_b, next_pending_keyframe, EncodedFrame, PassthroughTestEncoder,
+    VideoCodec, VideoEncoder,
 };
 use jhdesk_host::quality::{AdaptiveQualityController, EncoderTarget, NetworkFeedback};
 use jhdesk_host::HostError;
@@ -540,6 +542,62 @@ fn videotoolbox_hevc_encodes_synthetic_bgra_with_parameter_sets() -> TestResult 
         "expected VPS + SPS + PPS + IDR NAL units"
     );
     Ok(())
+}
+
+#[test]
+fn latest_frame_slot_drops_stale_frames_and_rejects_after_close() -> TestResult {
+    let slot = LatestFrameSlot::new();
+    assert!(slot.is_open());
+    assert_eq!(slot.take_latest()?, None);
+
+    let f1 = synthetic_bgra_frame(8, 8, 1_000, 1);
+    let f2 = synthetic_bgra_frame(8, 8, 2_000, 2);
+    let f3 = synthetic_bgra_frame(8, 8, 3_000, 3);
+    assert!(slot.publish(f1));
+    assert!(slot.publish(f2));
+    assert!(slot.publish(f3.clone()));
+
+    // Consumer receives only the newest frame (f3); stale f1 and f2 were dropped.
+    assert_eq!(slot.take_latest()?, Some(f3));
+    assert_eq!(slot.take_latest()?, None);
+
+    // Once closed, is_open() turns false so callbacks skip copying, and publish is rejected.
+    slot.close();
+    assert!(!slot.is_open());
+    assert!(!slot.publish(synthetic_bgra_frame(8, 8, 4_000, 4)));
+    assert!(matches!(slot.take_latest(), Err(HostError::Capture(_))));
+    Ok(())
+}
+
+#[test]
+fn pending_keyframe_is_retained_until_actual_keyframe_is_emitted() {
+    let delta = EncodedFrame {
+        codec: VideoCodec::H264,
+        is_keyframe: false,
+        pts_us: 16_667,
+        annex_b_nals: vec![0x00, 0x00, 0x00, 0x01, 0x41],
+    };
+    let keyframe = EncodedFrame {
+        codec: VideoCodec::H264,
+        is_keyframe: true,
+        pts_us: 33_333,
+        annex_b_nals: vec![0x00, 0x00, 0x00, 0x01, 0x65],
+    };
+
+    // Unrequested drop/delta stays false.
+    assert!(!next_pending_keyframe(false, false, None));
+    assert!(!next_pending_keyframe(false, false, Some(&delta)));
+
+    // Requested keyframe dropped or returning a delta frame remains pending.
+    assert!(next_pending_keyframe(false, true, None));
+    assert!(next_pending_keyframe(false, true, Some(&delta)));
+    assert!(next_pending_keyframe(true, false, None));
+    assert!(next_pending_keyframe(true, false, Some(&delta)));
+
+    // Emitting an actual keyframe clears the pending flag.
+    assert!(!next_pending_keyframe(true, false, Some(&keyframe)));
+    assert!(!next_pending_keyframe(false, true, Some(&keyframe)));
+    assert!(!next_pending_keyframe(false, false, Some(&keyframe)));
 }
 
 #[cfg(target_os = "macos")]

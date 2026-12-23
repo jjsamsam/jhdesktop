@@ -9,7 +9,8 @@ use screencapturekit::cv::CVPixelBuffer;
 
 use crate::capture::{RawVideoFrame, VideoFrameData};
 use crate::encoder::{
-    length_prefixed_to_annex_b, validate_raw_frame, EncodedFrame, VideoCodec, VideoEncoder,
+    length_prefixed_to_annex_b, next_pending_keyframe, validate_raw_frame, EncodedFrame,
+    VideoCodec, VideoEncoder,
 };
 use crate::quality::EncoderTarget;
 use crate::HostError;
@@ -286,12 +287,13 @@ struct CallbackState {
 
 fn create_mutable_dict() -> Result<CfOwned, HostError> {
     // SAFETY: Standard CoreFoundation dictionary callback statics are valid for the lifetime of the process.
+    // Use `&raw const` rather than `&` so no Rust reference to `c_void` is ever created.
     let dict = unsafe {
         CFDictionaryCreateMutable(
             ptr::null(),
             0,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
         )
     };
     CfOwned::from_retained(dict.cast())
@@ -363,11 +365,13 @@ fn extract_parameter_sets(
     include_sets: bool,
 ) -> Result<(usize, Vec<Vec<u8>>), HostError> {
     if format_desc.is_null() {
-        return Ok((4, Vec::new()));
+        return Err(HostError::Encoder(
+            "CMSampleBuffer missing CMFormatDescription".into(),
+        ));
     }
 
     let mut count: usize = 0;
-    let mut nal_header_len: i32 = 4;
+    let mut nal_header_len: i32 = 0;
 
     // SAFETY: `format_desc` is checked non-null and borrowed from the live `CMSampleBuffer`
     // inside `compression_output_callback`. Passing null pointers for out data/size queries
@@ -393,18 +397,30 @@ fn extract_parameter_sets(
         }
     };
     if status != 0 {
-        return Ok((4, Vec::new()));
+        return Err(HostError::Encoder(format!(
+            "CMVideoFormatDescription parameter set query failed with OSStatus {status}"
+        )));
     }
 
     let length_size = match nal_header_len {
         1 => 1,
         2 => 2,
         4 => 4,
-        _ => 4,
+        other => {
+            return Err(HostError::Encoder(format!(
+                "invalid NAL unit header length: {other}"
+            )));
+        }
     };
 
     if !include_sets {
         return Ok((length_size, Vec::new()));
+    }
+
+    if count == 0 {
+        return Err(HostError::Encoder(
+            "keyframe format description contains no parameter sets".into(),
+        ));
     }
 
     let mut sets = Vec::with_capacity(count);
@@ -434,12 +450,15 @@ fn extract_parameter_sets(
                 ),
             }
         };
-        if ps_status == 0 && !ps_ptr.is_null() && ps_size > 0 {
-            // SAFETY: `ps_ptr` is non-null and valid for `ps_size` bytes while `format_desc`
-            // remains borrowed for the duration of the output callback; we immediately copy out.
-            let bytes = unsafe { std::slice::from_raw_parts(ps_ptr, ps_size) };
-            sets.push(bytes.to_vec());
+        if ps_status != 0 || ps_ptr.is_null() || ps_size == 0 {
+            return Err(HostError::Encoder(format!(
+                "failed to extract parameter set {idx} (OSStatus {ps_status}, size {ps_size})"
+            )));
         }
+        // SAFETY: `ps_ptr` is non-null and valid for `ps_size` bytes while `format_desc`
+        // remains borrowed for the duration of the output callback; we immediately copy out.
+        let bytes = unsafe { std::slice::from_raw_parts(ps_ptr, ps_size) };
+        sets.push(bytes.to_vec());
     }
 
     Ok((length_size, sets))
@@ -948,7 +967,7 @@ impl VideoEncoder for VideoToolboxEncoder {
         self.session = None;
         let session = VtSession::new(width, height, codec, target)?;
         self.session = Some(session);
-        self.pending_keyframe = target.force_keyframe;
+        self.pending_keyframe |= target.force_keyframe;
         Ok(())
     }
 
@@ -964,8 +983,14 @@ impl VideoEncoder for VideoToolboxEncoder {
         };
         validate_raw_frame(session.width, session.height, frame)?;
 
+        // Retain the keyframe request before encoding so any drop or error retries on the next
+        // frame; clear only once an actual keyframe is emitted below.
+        let should_force_kf = force_keyframe || self.pending_keyframe;
+        if should_force_kf {
+            self.pending_keyframe = true;
+        }
+
         let pixel_buffer = create_pixel_buffer(frame)?;
-        let should_force_kf = force_keyframe || std::mem::take(&mut self.pending_keyframe);
         let frame_props = if should_force_kf {
             let dict = create_mutable_dict()?;
             // SAFETY: `dict` is a valid mutable CFDictionary; key/value are global CF constants.
@@ -1019,13 +1044,19 @@ impl VideoEncoder for VideoToolboxEncoder {
             )));
         }
 
-        let mut guard = session
-            .state
-            .lock()
-            .map_err(|_| HostError::Encoder("VideoToolbox callback mutex poisoned".into()))?;
-        if let Some(err) = guard.last_error.take() {
-            return Err(HostError::Encoder(err));
-        }
-        Ok(guard.frames.pop_front())
+        let emitted = {
+            let mut guard = session
+                .state
+                .lock()
+                .map_err(|_| HostError::Encoder("VideoToolbox callback mutex poisoned".into()))?;
+            if let Some(err) = guard.last_error.take() {
+                return Err(HostError::Encoder(err));
+            }
+            guard.frames.pop_front()
+        };
+
+        self.pending_keyframe =
+            next_pending_keyframe(self.pending_keyframe, force_keyframe, emitted.as_ref());
+        Ok(emitted)
     }
 }

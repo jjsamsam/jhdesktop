@@ -83,8 +83,12 @@ pub struct DisplayObserver {
     tx_ptr: *const mpsc::UnboundedSender<DisplayReconfigEvent>,
 }
 
-// SAFETY: `UnboundedSender<DisplayReconfigEvent>` is `Send + Sync` and CoreGraphics allows
-// removing a registered callback with the same function pointer and `user_info` value.
+// SAFETY: `UnboundedSender<DisplayReconfigEvent>` is `Send + Sync`. CoreGraphics permits
+// unregistering a callback from any thread with the same function pointer and `user_info`
+// context pointer. Teardown assumes CoreGraphics ceases invoking `reconfig_callback` once
+// `CGDisplayRemoveReconfigurationCallback` returns `kCGErrorSuccess` (macOS dispatches display
+// reconfiguration callbacks on the registered run-loop thread); if removal fails, `Drop` leaks
+// `tx_ptr` rather than risking a use-after-free.
 unsafe impl Send for DisplayObserver {}
 
 impl DisplayObserver {
@@ -114,14 +118,26 @@ impl DisplayObserver {
 
 impl Drop for DisplayObserver {
     fn drop(&mut self) {
-        // SAFETY: Removing the callback BEFORE reclaiming `self.tx_ptr` guarantees CoreGraphics
-        // will not invoke `reconfig_callback` with a dangling pointer.
-        unsafe {
-            let _ = CGDisplayRemoveReconfigurationCallback(
+        // SAFETY: `self.tx_ptr` was produced by `Arc::into_raw` in `register()`. Remove the
+        // callback first and only reclaim the `Arc` when CoreGraphics confirms removal succeeded.
+        let status = unsafe {
+            CGDisplayRemoveReconfigurationCallback(
                 reconfig_callback,
                 self.tx_ptr as *mut c_void,
+            )
+        };
+        if status == K_CG_ERROR_SUCCESS {
+            // SAFETY: Removal returned `kCGErrorSuccess`, so CoreGraphics will not invoke
+            // `reconfig_callback` with `self.tx_ptr` again.
+            unsafe {
+                drop(Arc::from_raw(self.tx_ptr));
+            }
+        } else {
+            // Intentionally leak `tx_ptr` to avoid a use-after-free if CoreGraphics still holds it.
+            tracing::warn!(
+                cg_error = status,
+                "CGDisplayRemoveReconfigurationCallback failed; leaking callback context to avoid UAF"
             );
-            drop(Arc::from_raw(self.tx_ptr));
         }
     }
 }

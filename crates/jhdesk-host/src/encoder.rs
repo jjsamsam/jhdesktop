@@ -39,6 +39,21 @@ pub trait VideoEncoder: Send {
     ) -> Result<Option<EncodedFrame>, HostError>;
 }
 
+/// Tracks whether an IDR keyframe request must remain pending after an encode attempt.
+/// Clears the pending flag only when an actual keyframe is emitted so dropped frames or
+/// transient encoder errors retry keyframe generation on the next frame.
+pub fn next_pending_keyframe(
+    prev_pending: bool,
+    force_now: bool,
+    emitted: Option<&EncodedFrame>,
+) -> bool {
+    let requested = prev_pending || force_now;
+    match emitted {
+        Some(frame) if frame.is_keyframe => false,
+        _ => requested,
+    }
+}
+
 pub fn length_prefixed_to_annex_b(
     data: &[u8],
     nal_length_size: usize,
@@ -230,7 +245,7 @@ impl VideoEncoder for PassthroughTestEncoder {
         };
         validate_raw_frame(cfg.width, cfg.height, frame)?;
 
-        let is_keyframe = force_keyframe || std::mem::take(&mut self.pending_keyframe);
+        let is_keyframe = force_keyframe || self.pending_keyframe;
         let mut annex_b_nals = Vec::with_capacity(64);
         let seq_tag = (self.emitted_frames & 0xff) as u8;
         let bitrate_tag = (cfg.target.bitrate_kbps & 0xff) as u8;
@@ -268,11 +283,14 @@ impl VideoEncoder for PassthroughTestEncoder {
 
         self.emitted_frames = self.emitted_frames.saturating_add(1);
 
-        Ok(Some(EncodedFrame {
+        let emitted = EncodedFrame {
             codec: cfg.codec,
             is_keyframe,
             pts_us: frame.pts_us,
             annex_b_nals,
-        }))
+        };
+        self.pending_keyframe =
+            next_pending_keyframe(self.pending_keyframe, force_keyframe, Some(&emitted));
+        Ok(Some(emitted))
     }
 }
