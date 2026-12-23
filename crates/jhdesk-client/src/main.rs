@@ -1378,10 +1378,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ["--check-config"] => {
-            // Initialize tracing only for GUI mode so --version / --check-config stdout stays clean.
-    let _ = tracing_subscriber::fmt::try_init();
-
-    let config_path = default_host_store_path();
+            let config_path = default_host_store_path();
             match HostStore::load_or_default(config_path) {
                 Ok(store) => {
                     println!(
