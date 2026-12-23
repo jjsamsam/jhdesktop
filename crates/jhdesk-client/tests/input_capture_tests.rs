@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use jhdesk_client::input::{
     macos_vk_to_key_code, project_window_pointer_to_normalized, windows_vk_to_key_code,
-    HookDecision, KeyboardCaptureController, ViewportRect,
+    HookDecision, KeyboardCaptureController, SharedHookState, ViewportRect,
 };
 use jhdesk_client::store::UngrabChord;
 use jhdesk_core::input_guard::StuckKeyGuard;
@@ -435,7 +437,8 @@ fn windows_vk_and_macos_vk_tables_map_all_modifiers_and_hangul() {
     // Korean / special keys.
     assert_eq!(windows_vk_to_key_code(0x15, false), Some(KeyCode::Hangul));
     assert_eq!(windows_vk_to_key_code(0x19, false), Some(KeyCode::Hanja));
-    assert_eq!(windows_vk_to_key_code(0x13, false), Some(KeyCode::Pause));
+    assert_eq!(windows_vk_to_key_code(0x03, false), Some(KeyCode::Pause)); // VK_CANCEL
+    assert_eq!(windows_vk_to_key_code(0x13, false), Some(KeyCode::Pause)); // VK_PAUSE
     assert_eq!(windows_vk_to_key_code(0x14, false), Some(KeyCode::CapsLock));
 
     // Letters, digits, F1-F12, arrows, nav, OEM punctuation.
@@ -717,4 +720,78 @@ fn project_window_pointer_maps_fit_actual_and_fill_correctly() {
         project_window_pointer_to_normalized(0.0, 0.0, zero_vp, (1920, 1080), FitMode::Fit),
         None
     );
+}
+
+#[test]
+fn windows_vk_cancel_triggers_ungrab_chord_and_shared_hook_state_serializes_release_all() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let controller = KeyboardCaptureController::new(
+        windows_habit_config(KoreanToggleTarget::CtrlSpace),
+        UngrabChord::windows_default(),
+    );
+    let state = Arc::new(SharedHookState::new(controller, tx));
+
+    // Inactive state ignores keys and emits nothing on repeated deactivate.
+    assert!(!state.is_active_fast());
+    assert!(!state.handle_key_event(KeyCode::KeyA, true));
+    state.set_active(false);
+    assert!(rx.try_recv().is_err());
+
+    // Ctrl+Alt+VK_CANCEL (0x03) ungrabs and emits ReleaseAll as the final event.
+    state.set_active(true);
+    assert!(state.is_active_fast());
+    assert!(state.handle_key_event(KeyCode::ControlLeft, true));
+    assert!(state.handle_key_event(KeyCode::AltLeft, true));
+    let cancel_key = windows_vk_to_key_code(0x03, false);
+    assert_eq!(cancel_key, Some(KeyCode::Pause));
+    if let Some(code) = cancel_key {
+        assert!(state.handle_key_event(code, true));
+    }
+    assert!(!state.is_active_fast());
+    assert!(!state.handle_key_event(KeyCode::KeyA, true));
+
+    assert_eq!(
+        rx.try_recv(),
+        Ok(InputEvent::Key {
+            code: KeyCode::MetaLeft,
+            pressed: true,
+        })
+    );
+    assert_eq!(
+        rx.try_recv(),
+        Ok(InputEvent::Key {
+            code: KeyCode::AltLeft,
+            pressed: true,
+        })
+    );
+    assert_eq!(rx.try_recv(), Ok(InputEvent::ReleaseAll));
+    assert!(rx.try_recv().is_err());
+
+    // Concurrent set_active(false) and handle_key_event must never emit a Key after ReleaseAll.
+    for _ in 0..200 {
+        state.set_active(true);
+        let barrier = Arc::new(Barrier::new(2));
+        let hook_state = Arc::clone(&state);
+        let hook_barrier = Arc::clone(&barrier);
+        let worker = thread::spawn(move || {
+            hook_barrier.wait();
+            let _ = hook_state.handle_key_event(KeyCode::KeyA, true);
+        });
+        barrier.wait();
+        state.set_active(false);
+        let _ = worker.join();
+
+        let mut saw_release_all = false;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, InputEvent::ReleaseAll) {
+                saw_release_all = true;
+            } else {
+                assert!(
+                    !saw_release_all,
+                    "observed key event {event:?} after ReleaseAll"
+                );
+            }
+        }
+        assert!(saw_release_all, "expected ReleaseAll on deactivation");
+    }
 }

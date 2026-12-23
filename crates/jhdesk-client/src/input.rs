@@ -113,7 +113,8 @@ pub fn windows_vk_to_key_code(vk: u32, extended: bool) -> Option<KeyCode> {
             KeyCode::AltLeft
         }),
         // Lock, IME, and special keys
-        0x13 => Some(KeyCode::Pause),
+        0x03 => Some(KeyCode::Pause), // VK_CANCEL (emitted on Windows for Ctrl+Pause/Break)
+        0x13 => Some(KeyCode::Pause), // VK_PAUSE
         0x14 => Some(KeyCode::CapsLock),
         0x15 => Some(KeyCode::Hangul), // VK_HANGUL / VK_KANA / VK_HANGEUL
         0x19 => Some(KeyCode::Hanja),  // VK_HANJA / VK_KANJI
@@ -515,12 +516,12 @@ impl SharedHookState {
         }
 
         self.active.store(false, Ordering::Release);
-        let release_events = match self.controller.lock() {
-            Ok(mut controller) => controller.on_focus_lost(),
-            Err(_) => Vec::new(),
-        };
-        for event in release_events {
-            let _ = self.event_tx.send(event);
+        // Send while holding the mutex so a concurrent `handle_key_event` cannot emit a key
+        // press strictly after `InputEvent::ReleaseAll`.
+        if let Ok(mut controller) = self.controller.lock() {
+            for event in controller.on_focus_lost() {
+                let _ = self.event_tx.send(event);
+            }
         }
     }
 
@@ -546,21 +547,15 @@ impl SharedHookState {
             return false;
         }
 
-        let decision = match self.controller.lock() {
-            Ok(mut controller) => {
-                let decision = controller.on_local_key(code, pressed);
-                if matches!(decision, HookDecision::UngrabAndReleaseAll) {
-                    self.active.store(false, Ordering::Release);
-                }
-                decision
-            }
-            Err(_) => {
-                tracing::warn!("keyboard capture controller mutex poisoned; passing key through");
-                self.active.store(false, Ordering::Release);
-                return false;
-            }
+        // Send while holding the mutex (UnboundedSender::send is non-blocking) so emitted events
+        // stay strictly serialized with `set_active(false)` and `UngrabAndReleaseAll`.
+        let Ok(mut controller) = self.controller.lock() else {
+            tracing::warn!("keyboard capture controller mutex poisoned; passing key through");
+            self.active.store(false, Ordering::Release);
+            return false;
         };
 
+        let decision = controller.on_local_key(code, pressed);
         match decision {
             HookDecision::PassToLocalOs => false,
             HookDecision::ConsumeAndForward(events) => {
@@ -570,6 +565,7 @@ impl SharedHookState {
                 true
             }
             HookDecision::UngrabAndReleaseAll => {
+                self.active.store(false, Ordering::Release);
                 let _ = self.event_tx.send(InputEvent::ReleaseAll);
                 true
             }
