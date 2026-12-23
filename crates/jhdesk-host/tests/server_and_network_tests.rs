@@ -63,6 +63,9 @@ impl Drop for TestDir {
 struct MockSignalHandler {
     offers: Mutex<Vec<(String, String)>>,
     ice_candidates: Mutex<Vec<(String, String)>>,
+    last_host_ice_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    offer_error: Mutex<Option<HostError>>,
+    ice_error: Mutex<Option<HostError>>,
 }
 
 impl SignalHandler for MockSignalHandler {
@@ -73,6 +76,10 @@ impl SignalHandler for MockSignalHandler {
         host_ice_tx: mpsc::UnboundedSender<String>,
     ) -> SignalFuture<'_, Result<String, HostError>> {
         Box::pin(async move {
+            *self.last_host_ice_tx.lock().await = Some(host_ice_tx.clone());
+            if let Some(err) = self.offer_error.lock().await.clone() {
+                return Err(err);
+            }
             self.offers.lock().await.push((device_id, sdp_offer));
             let _ = host_ice_tx.send("candidate:host-1".to_owned());
             Ok("v=0 mock-answer".to_owned())
@@ -85,6 +92,9 @@ impl SignalHandler for MockSignalHandler {
         candidate: String,
     ) -> SignalFuture<'_, Result<(), HostError>> {
         Box::pin(async move {
+            if let Some(err) = self.ice_error.lock().await.clone() {
+                return Err(err);
+            }
             self.ice_candidates
                 .lock()
                 .await
@@ -116,9 +126,10 @@ async fn read_json(body: Body) -> Result<serde_json::Value, Box<dyn std::error::
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn generate_test_cert(
+fn generate_test_cert_window(
     fqdn: &str,
-    valid_days: i64,
+    not_before_offset: Duration,
+    not_after_offset: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let mut params = CertificateParams::new(Vec::new())?;
@@ -127,13 +138,20 @@ fn generate_test_cert(
     dn.push(DnType::CommonName, fqdn);
     params.distinguished_name = dn;
     let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::hours(1);
-    params.not_after = now + Duration::days(valid_days);
+    params.not_before = now + not_before_offset;
+    params.not_after = now + not_after_offset;
     let cert = params.self_signed(&key_pair)?;
     Ok((
         cert.pem().into_bytes(),
         key_pair.serialize_pem().into_bytes(),
     ))
+}
+
+fn generate_test_cert(
+    fqdn: &str,
+    valid_days: i64,
+) -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
+    generate_test_cert_window(fqdn, -Duration::hours(1), Duration::days(valid_days))
 }
 
 #[test]
@@ -229,7 +247,7 @@ fn fallback_self_signed_tls_generates_valid_ecdsa_cert_and_stable_fingerprint(
 }
 
 #[test]
-fn load_or_provision_tls_reuses_valid_cached_tailscale_cert_and_rejects_expiring(
+fn load_or_provision_tls_reuses_valid_retains_unexpired_on_renewal_failure_and_falls_back_when_expired(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dir_valid = TestDir::new("ts-cert-valid")?;
     let fqdn = "mac-mini.tail999.ts.net";
@@ -245,14 +263,29 @@ fn load_or_provision_tls_reuses_valid_cached_tailscale_cert_and_rejects_expiring
     assert!(loaded.is_tailscale_trusted);
     assert_eq!(loaded.sha256_fingerprint, cert_sha256_fingerprint(&cert_pem)?);
 
+    // (a) Unexpired cert with < 14 days remaining: renewal fails, retain cached Tailscale cert.
     let dir_expiring = TestDir::new("ts-cert-expiring")?;
     let (exp_cert, exp_key) = generate_test_cert(fqdn, 5)?;
     fs::write(dir_expiring.path().join("tailscale.crt"), &exp_cert)?;
     fs::write(dir_expiring.path().join("tailscale.key"), &exp_key)?;
-    let renewed_or_fallback = load_or_provision_tls(&identity, dir_expiring.path())?;
-    assert_ne!(
-        renewed_or_fallback.sha256_fingerprint,
+    let retained = load_or_provision_tls(&identity, dir_expiring.path())?;
+    assert!(retained.is_tailscale_trusted);
+    assert_eq!(
+        retained.sha256_fingerprint,
         cert_sha256_fingerprint(&exp_cert)?
+    );
+
+    // (b) Actually expired cert: renewal fails, fall back to self-signed cert.
+    let dir_expired = TestDir::new("ts-cert-expired")?;
+    let (dead_cert, dead_key) =
+        generate_test_cert_window(fqdn, -Duration::days(30), -Duration::days(1))?;
+    fs::write(dir_expired.path().join("tailscale.crt"), &dead_cert)?;
+    fs::write(dir_expired.path().join("tailscale.key"), &dead_key)?;
+    let fallback = load_or_provision_tls(&identity, dir_expired.path())?;
+    assert!(!fallback.is_tailscale_trusted);
+    assert_ne!(
+        fallback.sha256_fingerprint,
+        cert_sha256_fingerprint(&dead_cert)?
     );
     Ok(())
 }
@@ -715,6 +748,165 @@ fn host_config_persists_and_reloads() -> Result<(), Box<dyn std::error::Error>> 
     assert_eq!(reloaded, custom);
     assert_eq!(reloaded.auth_store_path(), dir.path().join("devices.json"));
     assert_eq!(reloaded.cert_dir(), dir.path().join("certs"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn signal_ws_revokes_open_session_rejects_binary_and_forwards_handler_errors(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new("ws-edge-cases")?;
+    let signal = Arc::new(MockSignalHandler::default());
+    let state = make_state(dir.path(), Arc::clone(&signal))?;
+    let challenge = state.auth.write().await.create_pairing_challenge(now_unix()?);
+    let (device, token) = state
+        .auth
+        .write()
+        .await
+        .complete_pairing(&challenge.code, "Phone", "iOS", now_unix()?)?;
+
+    let router = build_router(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // 1. Binary frame returns structured JSON error without closing the socket.
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/signal/ws?token={token}"))
+            .await?;
+    ws.send(WsMessage::Binary(vec![0x01, 0x02, 0x03].into()))
+        .await?;
+    let bin_err_text = ws
+        .next()
+        .await
+        .ok_or("missing binary error frame")??
+        .into_text()?;
+    let bin_err_json: serde_json::Value = serde_json::from_str(&bin_err_text)?;
+    assert_eq!(bin_err_json["type"].as_str(), Some("error"));
+    assert_eq!(
+        bin_err_json["message"].as_str(),
+        Some("binary signaling messages are not supported")
+    );
+
+    // 2. SignalHandler errors from handle_offer and add_ice_candidate are forwarded as JSON errors.
+    *signal.offer_error.lock().await = Some(HostError::Signaling("offer rejected".to_owned()));
+    ws.send(WsMessage::Text(
+        serde_json::json!({"type": "offer", "sdp": "v=0 bad"})
+            .to_string()
+            .into(),
+    ))
+    .await?;
+    let offer_err_text = ws
+        .next()
+        .await
+        .ok_or("missing offer error frame")??
+        .into_text()?;
+    let offer_err_json: serde_json::Value = serde_json::from_str(&offer_err_text)?;
+    assert_eq!(offer_err_json["type"].as_str(), Some("error"));
+    assert_eq!(
+        offer_err_json["message"].as_str(),
+        Some("signaling error: offer rejected")
+    );
+    *signal.offer_error.lock().await = None;
+
+    *signal.ice_error.lock().await = Some(HostError::Signaling("bad ice".to_owned()));
+    ws.send(WsMessage::Text(
+        serde_json::json!({"type": "ice", "candidate": "candidate:bad"})
+            .to_string()
+            .into(),
+    ))
+    .await?;
+    let ice_err_text = ws
+        .next()
+        .await
+        .ok_or("missing ice error frame")??
+        .into_text()?;
+    let ice_err_json: serde_json::Value = serde_json::from_str(&ice_err_text)?;
+    assert_eq!(ice_err_json["type"].as_str(), Some("error"));
+    assert_eq!(
+        ice_err_json["message"].as_str(),
+        Some("signaling error: bad ice")
+    );
+    *signal.ice_error.lock().await = None;
+
+    // 3. Socket is still healthy after errors; valid offer succeeds.
+    ws.send(WsMessage::Text(
+        serde_json::json!({"type": "offer", "sdp": "v=0 ok"})
+            .to_string()
+            .into(),
+    ))
+    .await?;
+    let answer_text = ws.next().await.ok_or("missing answer frame")??.into_text()?;
+    let answer_json: serde_json::Value = serde_json::from_str(&answer_text)?;
+    assert_eq!(answer_json["type"].as_str(), Some("answer"));
+    let host_ice_text = ws.next().await.ok_or("missing host ice")??.into_text()?;
+    let host_ice_json: serde_json::Value = serde_json::from_str(&host_ice_text)?;
+    assert_eq!(host_ice_json["type"].as_str(), Some("ice"));
+
+    // 4. Mid-session revocation on incoming text frame sends error + close and skips handler.
+    assert!(state.auth.write().await.revoke_device(&device.device_id)?);
+    ws.send(WsMessage::Text(
+        serde_json::json!({"type": "ice", "candidate": "candidate:after-revoke"})
+            .to_string()
+            .into(),
+    ))
+    .await?;
+    let revoked_err_text = ws
+        .next()
+        .await
+        .ok_or("missing revoked error frame")??
+        .into_text()?;
+    let revoked_err_json: serde_json::Value = serde_json::from_str(&revoked_err_text)?;
+    assert_eq!(revoked_err_json["type"].as_str(), Some("error"));
+    assert_eq!(revoked_err_json["message"].as_str(), Some("device revoked"));
+    match ws.next().await {
+        Some(Ok(WsMessage::Close(_))) | None => {}
+        other => return Err(format!("expected Close after revocation, got {other:?}").into()),
+    }
+    assert!(signal.ice_candidates.lock().await.is_empty());
+
+    // 5. Mid-session revocation on outgoing host ICE candidate also sends error + close.
+    let challenge2 = state.auth.write().await.create_pairing_challenge(now_unix()?);
+    let (device2, token2) = state
+        .auth
+        .write()
+        .await
+        .complete_pairing(&challenge2.code, "Phone2", "iOS", now_unix()?)?;
+    let (mut ws2, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/signal/ws?token={token2}"))
+            .await?;
+    ws2.send(WsMessage::Text(
+        serde_json::json!({"type": "offer", "sdp": "v=0 ok-2"})
+            .to_string()
+            .into(),
+    ))
+    .await?;
+    let _ = ws2.next().await.ok_or("missing answer 2")??;
+    let _ = ws2.next().await.ok_or("missing ice 2")??;
+    let host_ice_tx = signal
+        .last_host_ice_tx
+        .lock()
+        .await
+        .clone()
+        .ok_or("missing captured host_ice_tx")?;
+
+    assert!(state.auth.write().await.revoke_device(&device2.device_id)?);
+    host_ice_tx.send("candidate:late-after-revoke".to_owned())?;
+    let late_err_text = ws2
+        .next()
+        .await
+        .ok_or("missing late revoked error frame")??
+        .into_text()?;
+    let late_err_json: serde_json::Value = serde_json::from_str(&late_err_text)?;
+    assert_eq!(late_err_json["type"].as_str(), Some("error"));
+    assert_eq!(late_err_json["message"].as_str(), Some("device revoked"));
+    match ws2.next().await {
+        Some(Ok(WsMessage::Close(_))) | None => {}
+        other => return Err(format!("expected Close after host-ice revocation, got {other:?}").into()),
+    }
+
+    server_task.abort();
     Ok(())
 }
 

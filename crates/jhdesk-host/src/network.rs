@@ -130,6 +130,11 @@ pub fn build_rustls_server_config(tls: &TlsMaterial) -> Result<RustlsConfig, Hos
     Ok(RustlsConfig::from_config(Arc::new(server_config)))
 }
 
+enum CachedTailscaleCert {
+    Fresh(TlsMaterial),
+    NeedsRenewal(TlsMaterial),
+}
+
 pub fn load_or_provision_tls(
     identity: &TailscaleIdentity,
     cert_dir: &Path,
@@ -139,13 +144,24 @@ pub fn load_or_provision_tls(
     if let Some(fqdn) = identity.fqdn.as_deref() {
         let cert_path = cert_dir.join(TAILSCALE_CERT_FILE);
         let key_path = cert_dir.join(TAILSCALE_KEY_FILE);
-        if let Some(material) = try_load_cached_tailscale_cert(&cert_path, &key_path, fqdn) {
-            return Ok(material);
-        }
+        let cached = try_load_cached_tailscale_cert(&cert_path, &key_path, fqdn);
+        let unexpired_fallback = match cached {
+            Some(CachedTailscaleCert::Fresh(material)) => return Ok(material),
+            Some(CachedTailscaleCert::NeedsRenewal(material)) => Some(material),
+            None => None,
+        };
 
         match provision_tailscale_cert(fqdn, cert_dir, &cert_path, &key_path) {
             Ok(material) => return Ok(material),
             Err(err) => {
+                if let Some(material) = unexpired_fallback {
+                    tracing::warn!(
+                        fqdn = %fqdn,
+                        error = %err,
+                        "failed to renew expiring Tailscale TLS certificate; continuing with unexpired cached certificate"
+                    );
+                    return Ok(material);
+                }
                 tracing::warn!(
                     fqdn = %fqdn,
                     error = %err,
@@ -168,16 +184,21 @@ fn try_load_cached_tailscale_cert(
     cert_path: &Path,
     key_path: &Path,
     fqdn: &str,
-) -> Option<TlsMaterial> {
+) -> Option<CachedTailscaleCert> {
     let cert_pem = fs::read(cert_path).ok()?;
     let key_pem = fs::read(key_path).ok()?;
-    let fingerprint = validate_tailscale_material(&cert_pem, &key_pem, fqdn).ok()?;
-    Some(TlsMaterial {
+    let (fingerprint, needs_renewal) = check_tailscale_material(&cert_pem, &key_pem, fqdn).ok()?;
+    let material = TlsMaterial {
         cert_pem,
         key_pem,
         sha256_fingerprint: fingerprint,
         is_tailscale_trusted: true,
-    })
+    };
+    if needs_renewal {
+        Some(CachedTailscaleCert::NeedsRenewal(material))
+    } else {
+        Some(CachedTailscaleCert::Fresh(material))
+    }
 }
 
 fn provision_tailscale_cert(
@@ -217,7 +238,7 @@ fn provision_tailscale_cert(
 
         let cert_pem = fs::read(&tmp_cert).map_err(|err| HostError::Io(err.to_string()))?;
         let key_pem = fs::read(&tmp_key).map_err(|err| HostError::Io(err.to_string()))?;
-        let sha256_fingerprint = validate_tailscale_material(&cert_pem, &key_pem, fqdn)?;
+        let (sha256_fingerprint, _) = check_tailscale_material(&cert_pem, &key_pem, fqdn)?;
 
         atomic_write_file(cert_path, &cert_pem, 0o644)?;
         atomic_write_file(key_path, &key_pem, 0o600)?;
@@ -235,25 +256,26 @@ fn provision_tailscale_cert(
     result
 }
 
-fn validate_tailscale_material(
+fn check_tailscale_material(
     cert_pem: &[u8],
     key_pem: &[u8],
     fqdn: &str,
-) -> Result<String, HostError> {
+) -> Result<(String, bool), HostError> {
     let (_, parsed_pem) = parse_x509_pem(cert_pem)
         .map_err(|err| HostError::Tls(format!("invalid certificate PEM: {err}")))?;
     let cert = parsed_pem
         .parse_x509()
         .map_err(|err| HostError::Tls(format!("invalid X.509 certificate: {err}")))?;
 
-    ensure_cert_has_margin(&cert, Duration::days(TAILSCALE_CERT_RENEW_DAYS))?;
+    let remaining = ensure_cert_currently_valid(&cert)?;
     if !cert_covers_dns(&cert, fqdn) {
         return Err(HostError::Tls(format!(
             "cached certificate does not cover hostname {fqdn}"
         )));
     }
     let _ = build_raw_server_config(cert_pem, key_pem)?;
-    Ok(hex::encode(Sha256::digest(&parsed_pem.contents)))
+    let needs_renewal = remaining < Duration::days(TAILSCALE_CERT_RENEW_DAYS);
+    Ok((hex::encode(Sha256::digest(&parsed_pem.contents)), needs_renewal))
 }
 
 fn try_load_cached_self_signed(
@@ -266,7 +288,10 @@ fn try_load_cached_self_signed(
     let (_, parsed_pem) = parse_x509_pem(&cert_pem).ok()?;
     let cert = parsed_pem.parse_x509().ok()?;
 
-    ensure_cert_has_margin(&cert, Duration::days(TAILSCALE_CERT_RENEW_DAYS)).ok()?;
+    let remaining = ensure_cert_currently_valid(&cert).ok()?;
+    if remaining < Duration::days(TAILSCALE_CERT_RENEW_DAYS) {
+        return None;
+    }
     if !cert_covers_self_signed_identity(&cert, identity) {
         return None;
     }
@@ -349,7 +374,7 @@ fn generate_and_persist_self_signed(
     })
 }
 
-fn ensure_cert_has_margin(cert: &X509Certificate<'_>, min_remaining: Duration) -> Result<(), HostError> {
+fn ensure_cert_currently_valid(cert: &X509Certificate<'_>) -> Result<Duration, HostError> {
     let validity = cert.validity();
     let now = ASN1Time::now();
     if !validity.is_valid_at(now) {
@@ -358,13 +383,10 @@ fn ensure_cert_has_margin(cert: &X509Certificate<'_>, min_remaining: Duration) -
     let Some(remaining) = validity.time_to_expiration() else {
         return Err(HostError::Tls("certificate has expired".to_owned()));
     };
-    if remaining < min_remaining {
-        return Err(HostError::Tls(format!(
-            "certificate expires too soon ({}s remaining)",
-            remaining.whole_seconds()
-        )));
+    if remaining <= Duration::ZERO {
+        return Err(HostError::Tls("certificate has expired".to_owned()));
     }
-    Ok(())
+    Ok(remaining)
 }
 
 fn cert_covers_self_signed_identity(
