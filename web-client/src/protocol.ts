@@ -91,7 +91,8 @@ export type KeyCode =
   | "Period"
   | "Slash"
   | "Hangul"
-  | "Hanja";
+  | "Hanja"
+  | "Pause";
 
 const KEY_CODE_SET: ReadonlySet<string> = new Set<KeyCode>([
   "KeyA",
@@ -179,6 +180,7 @@ const KEY_CODE_SET: ReadonlySet<string> = new Set<KeyCode>([
   "Slash",
   "Hangul",
   "Hanja",
+  "Pause",
 ]);
 
 export type MouseButton = "Left" | "Right" | "Middle";

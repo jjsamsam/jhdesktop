@@ -94,6 +94,7 @@ pub enum KeyCode {
     Slash,
     Hangul,
     Hanja,
+    Pause,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

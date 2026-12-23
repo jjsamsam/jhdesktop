@@ -1,0 +1,16 @@
+[package]
+name = "jhdesk-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hex = "0.4"
+jhdesk-core = { path = "../jhdesk-core" }
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[lints]
+workspace = true

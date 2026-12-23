@@ -200,6 +200,7 @@ pub fn key_code_to_macos_vk(code: KeyCode) -> Option<u16> {
         KeyCode::ArrowDown => Some(0x7D),
         KeyCode::ArrowUp => Some(0x7E),
         KeyCode::Hanja => None,
+        KeyCode::Pause => None,
     }
 }
 

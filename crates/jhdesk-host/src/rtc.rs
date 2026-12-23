@@ -144,7 +144,7 @@ where
 }
 
 enum IncomingTransferSlot {
-    Pending,
+    Pending { attempt_id: u64 },
     Active(Arc<Mutex<Option<IncomingFileTransfer>>>),
 }
 
@@ -155,7 +155,10 @@ struct OutgoingTransferHandle {
 }
 
 enum OutgoingTransferSlot {
-    Pending { cancelled: Arc<AtomicBool> },
+    Pending {
+        attempt_id: u64,
+        cancelled: Arc<AtomicBool>,
+    },
     Active(OutgoingTransferHandle),
 }
 
@@ -171,10 +174,15 @@ struct SessionRuntime {
     files_low_notify: Arc<Notify>,
     incoming_transfers: Mutex<BTreeMap<u64, IncomingTransferSlot>>,
     outgoing_transfers: Mutex<BTreeMap<u64, OutgoingTransferSlot>>,
+    next_transfer_attempt_id: AtomicU64,
     quality: Mutex<AdaptiveQualityController>,
 }
 
 impl SessionRuntime {
+    fn next_attempt_id(&self) -> u64 {
+        self.next_transfer_attempt_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     async fn send_control(&self, msg: &ControlMessage) {
         let maybe_dc = self.control_dc.lock().await.clone();
         let Some(dc) = maybe_dc else {
@@ -183,28 +191,126 @@ impl SessionRuntime {
         send_control_on_dc(&dc, msg).await;
     }
 
-    async fn reserve_incoming_transfer(&self, transfer_id: u64) -> bool {
+    async fn reserve_incoming_transfer(&self, transfer_id: u64) -> Option<u64> {
         let mut map = self.incoming_transfers.lock().await;
         match map.entry(transfer_id) {
             Entry::Vacant(slot) => {
-                slot.insert(IncomingTransferSlot::Pending);
-                true
+                let attempt_id = self.next_attempt_id();
+                slot.insert(IncomingTransferSlot::Pending { attempt_id });
+                Some(attempt_id)
             }
-            Entry::Occupied(_) => false,
+            Entry::Occupied(_) => None,
         }
     }
 
-    async fn reserve_outgoing_transfer(&self, transfer_id: u64) -> Option<Arc<AtomicBool>> {
+    async fn finish_incoming_pending_ok(
+        &self,
+        transfer_id: u64,
+        attempt_id: u64,
+        transfer: IncomingFileTransfer,
+    ) -> Option<IncomingFileTransfer> {
+        let mut map = self.incoming_transfers.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            if matches!(
+                map.get(&transfer_id),
+                Some(IncomingTransferSlot::Pending { attempt_id: current })
+                    if *current == attempt_id
+            ) {
+                map.remove(&transfer_id);
+            }
+            return Some(transfer);
+        }
+        if let Some(slot) = map.get_mut(&transfer_id) {
+            if matches!(
+                slot,
+                IncomingTransferSlot::Pending { attempt_id: current }
+                    if *current == attempt_id
+            ) {
+                *slot = IncomingTransferSlot::Active(Arc::new(Mutex::new(Some(transfer))));
+                return None;
+            }
+        }
+        Some(transfer)
+    }
+
+    async fn abort_incoming_pending(&self, transfer_id: u64, attempt_id: u64) -> bool {
+        let mut map = self.incoming_transfers.lock().await;
+        if matches!(
+            map.get(&transfer_id),
+            Some(IncomingTransferSlot::Pending { attempt_id: current })
+                if *current == attempt_id
+        ) {
+            map.remove(&transfer_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn reserve_outgoing_transfer(&self, transfer_id: u64) -> Option<(u64, Arc<AtomicBool>)> {
         let mut map = self.outgoing_transfers.lock().await;
         match map.entry(transfer_id) {
             Entry::Vacant(slot) => {
+                let attempt_id = self.next_attempt_id();
                 let cancelled = Arc::new(AtomicBool::new(false));
                 slot.insert(OutgoingTransferSlot::Pending {
+                    attempt_id,
                     cancelled: Arc::clone(&cancelled),
                 });
-                Some(cancelled)
+                Some((attempt_id, cancelled))
             }
             Entry::Occupied(_) => None,
+        }
+    }
+
+    async fn finish_outgoing_pending_ok(
+        &self,
+        transfer_id: u64,
+        attempt_id: u64,
+        cancelled: &Arc<AtomicBool>,
+        transfer: OutgoingFileTransfer,
+    ) -> Result<(Arc<Mutex<Option<OutgoingFileTransfer>>>, Arc<Notify>), OutgoingFileTransfer> {
+        let mut map = self.outgoing_transfers.lock().await;
+        if self.closed.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+            if matches!(
+                map.get(&transfer_id),
+                Some(OutgoingTransferSlot::Pending { attempt_id: current, .. })
+                    if *current == attempt_id
+            ) {
+                map.remove(&transfer_id);
+            }
+            return Err(transfer);
+        }
+        if let Some(slot) = map.get_mut(&transfer_id) {
+            if matches!(
+                slot,
+                OutgoingTransferSlot::Pending { attempt_id: current, .. }
+                    if *current == attempt_id
+            ) {
+                let transfer_arc = Arc::new(Mutex::new(Some(transfer)));
+                let credit_notify = Arc::new(Notify::new());
+                *slot = OutgoingTransferSlot::Active(OutgoingTransferHandle {
+                    transfer: Arc::clone(&transfer_arc),
+                    credit_notify: Arc::clone(&credit_notify),
+                    cancelled: Arc::clone(cancelled),
+                });
+                return Ok((transfer_arc, credit_notify));
+            }
+        }
+        Err(transfer)
+    }
+
+    async fn abort_outgoing_pending(&self, transfer_id: u64, attempt_id: u64) -> bool {
+        let mut map = self.outgoing_transfers.lock().await;
+        if matches!(
+            map.get(&transfer_id),
+            Some(OutgoingTransferSlot::Pending { attempt_id: current, .. })
+                if *current == attempt_id
+        ) {
+            map.remove(&transfer_id);
+            true
+        } else {
+            false
         }
     }
 
@@ -308,7 +414,7 @@ impl SessionRuntime {
         };
         for entry in outgoing {
             match entry {
-                OutgoingTransferSlot::Pending { cancelled } => {
+                OutgoingTransferSlot::Pending { cancelled, .. } => {
                     cancelled.store(true, Ordering::Release);
                 }
                 OutgoingTransferSlot::Active(handle) => {
@@ -466,6 +572,7 @@ where
             files_low_notify: Arc::new(Notify::new()),
             incoming_transfers: Mutex::new(BTreeMap::new()),
             outgoing_transfers: Mutex::new(BTreeMap::new()),
+            next_transfer_attempt_id: AtomicU64::new(1),
             quality: Mutex::new(initial_quality),
         });
 
@@ -1267,7 +1374,7 @@ async fn handle_file_control(
             total_bytes,
             sha256_hex,
         } => {
-            if !session.reserve_incoming_transfer(transfer_id).await {
+            let Some(attempt_id) = session.reserve_incoming_transfer(transfer_id).await else {
                 session
                     .send_control(&ControlMessage::FileControl(
                         FileControlMessage::TransferError {
@@ -1277,7 +1384,7 @@ async fn handle_file_control(
                     ))
                     .await;
                 return;
-            }
+            };
 
             let receive_dir = config.receive_dir.clone();
             let started = tokio::task::spawn_blocking(move || {
@@ -1293,60 +1400,36 @@ async fn handle_file_control(
 
             match started {
                 Ok(Ok(transfer)) => {
-                    let cancel_transfer = {
-                        let mut map = session.incoming_transfers.lock().await;
-                        if session.closed.load(Ordering::Acquire) {
-                            if matches!(map.get(&transfer_id), Some(IncomingTransferSlot::Pending))
-                            {
-                                map.remove(&transfer_id);
-                            }
-                            Some(transfer)
-                        } else if let Some(slot) = map.get_mut(&transfer_id) {
-                            if matches!(slot, IncomingTransferSlot::Pending) {
-                                *slot = IncomingTransferSlot::Active(Arc::new(Mutex::new(Some(
-                                    transfer,
-                                ))));
-                                None
-                            } else {
-                                Some(transfer)
-                            }
-                        } else {
-                            Some(transfer)
-                        }
-                    };
-                    if let Some(transfer) = cancel_transfer {
+                    if let Some(transfer) = session
+                        .finish_incoming_pending_ok(transfer_id, attempt_id, transfer)
+                        .await
+                    {
                         cancel_incoming_blocking(transfer, "cancelled_during_start").await;
                     }
                 }
                 Ok(Err(err)) => {
-                    let mut map = session.incoming_transfers.lock().await;
-                    if matches!(map.get(&transfer_id), Some(IncomingTransferSlot::Pending)) {
-                        map.remove(&transfer_id);
+                    if session.abort_incoming_pending(transfer_id, attempt_id).await {
+                        session
+                            .send_control(&ControlMessage::FileControl(
+                                FileControlMessage::TransferError {
+                                    transfer_id,
+                                    reason: err.to_string(),
+                                },
+                            ))
+                            .await;
                     }
-                    drop(map);
-                    session
-                        .send_control(&ControlMessage::FileControl(
-                            FileControlMessage::TransferError {
-                                transfer_id,
-                                reason: err.to_string(),
-                            },
-                        ))
-                        .await;
                 }
                 Err(err) => {
-                    let mut map = session.incoming_transfers.lock().await;
-                    if matches!(map.get(&transfer_id), Some(IncomingTransferSlot::Pending)) {
-                        map.remove(&transfer_id);
+                    if session.abort_incoming_pending(transfer_id, attempt_id).await {
+                        session
+                            .send_control(&ControlMessage::FileControl(
+                                FileControlMessage::TransferError {
+                                    transfer_id,
+                                    reason: format!("upload start task failed: {err}"),
+                                },
+                            ))
+                            .await;
                     }
-                    drop(map);
-                    session
-                        .send_control(&ControlMessage::FileControl(
-                            FileControlMessage::TransferError {
-                                transfer_id,
-                                reason: format!("upload start task failed: {err}"),
-                            },
-                        ))
-                        .await;
                 }
             }
         }
@@ -1387,7 +1470,7 @@ async fn handle_file_control(
             }
             if let Some(entry) = session.outgoing_transfers.lock().await.remove(&transfer_id) {
                 match entry {
-                    OutgoingTransferSlot::Pending { cancelled } => {
+                    OutgoingTransferSlot::Pending { cancelled, .. } => {
                         cancelled.store(true, Ordering::Release);
                     }
                     OutgoingTransferSlot::Active(outgoing) => {
@@ -1413,7 +1496,7 @@ async fn start_outgoing_download(
     session: Arc<SessionRuntime>,
     config: Arc<RtcSessionConfig>,
 ) {
-    let Some(cancelled) = session.reserve_outgoing_transfer(transfer_id).await else {
+    let Some((attempt_id, cancelled)) = session.reserve_outgoing_transfer(transfer_id).await else {
         session
             .send_control(&ControlMessage::FileControl(
                 FileControlMessage::TransferError {
@@ -1444,41 +1527,29 @@ async fn start_outgoing_download(
     let (filename, transfer) = match opened {
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
-            let mut map = session.outgoing_transfers.lock().await;
-            if matches!(
-                map.get(&transfer_id),
-                Some(OutgoingTransferSlot::Pending { .. })
-            ) {
-                map.remove(&transfer_id);
+            if session.abort_outgoing_pending(transfer_id, attempt_id).await {
+                session
+                    .send_control(&ControlMessage::FileControl(
+                        FileControlMessage::TransferError {
+                            transfer_id,
+                            reason: err.to_string(),
+                        },
+                    ))
+                    .await;
             }
-            drop(map);
-            session
-                .send_control(&ControlMessage::FileControl(
-                    FileControlMessage::TransferError {
-                        transfer_id,
-                        reason: err.to_string(),
-                    },
-                ))
-                .await;
             return;
         }
         Err(err) => {
-            let mut map = session.outgoing_transfers.lock().await;
-            if matches!(
-                map.get(&transfer_id),
-                Some(OutgoingTransferSlot::Pending { .. })
-            ) {
-                map.remove(&transfer_id);
+            if session.abort_outgoing_pending(transfer_id, attempt_id).await {
+                session
+                    .send_control(&ControlMessage::FileControl(
+                        FileControlMessage::TransferError {
+                            transfer_id,
+                            reason: format!("download open task failed: {err}"),
+                        },
+                    ))
+                    .await;
             }
-            drop(map);
-            session
-                .send_control(&ControlMessage::FileControl(
-                    FileControlMessage::TransferError {
-                        transfer_id,
-                        reason: format!("download open task failed: {err}"),
-                    },
-                ))
-                .await;
             return;
         }
     };
@@ -1486,40 +1557,16 @@ async fn start_outgoing_download(
     let total_bytes = transfer.total_bytes();
     let sha256_hex = transfer.sha256_hex().to_owned();
 
-    let transfer_arc = Arc::new(Mutex::new(Some(transfer)));
-    let credit_notify = Arc::new(Notify::new());
-    let installed = {
-        let mut map = session.outgoing_transfers.lock().await;
-        if session.closed.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
-            if matches!(
-                map.get(&transfer_id),
-                Some(OutgoingTransferSlot::Pending { .. })
-            ) {
-                map.remove(&transfer_id);
-            }
-            false
-        } else if let Some(slot) = map.get_mut(&transfer_id) {
-            if matches!(slot, OutgoingTransferSlot::Pending { .. }) {
-                *slot = OutgoingTransferSlot::Active(OutgoingTransferHandle {
-                    transfer: Arc::clone(&transfer_arc),
-                    credit_notify: Arc::clone(&credit_notify),
-                    cancelled: Arc::clone(&cancelled),
-                });
-                true
-            } else {
-                false
-            }
-        } else {
-            false
+    let (transfer_arc, credit_notify) = match session
+        .finish_outgoing_pending_ok(transfer_id, attempt_id, &cancelled, transfer)
+        .await
+    {
+        Ok(pair) => pair,
+        Err(transfer) => {
+            drop_outgoing_blocking(transfer).await;
+            return;
         }
     };
-
-    if !installed {
-        if let Some(t) = transfer_arc.lock().await.take() {
-            drop_outgoing_blocking(t).await;
-        }
-        return;
-    }
 
     session
         .send_control(&ControlMessage::FileControl(
@@ -2199,6 +2246,7 @@ mod tests {
             files_low_notify: Arc::new(Notify::new()),
             incoming_transfers: Mutex::new(BTreeMap::new()),
             outgoing_transfers: Mutex::new(BTreeMap::new()),
+            next_transfer_attempt_id: AtomicU64::new(1),
             quality: Mutex::new(AdaptiveQualityController::new()),
         }))
     }
@@ -2371,6 +2419,147 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
             .count();
         assert_eq!(remaining_parts, 0);
+
+        let _ = session.pc.close().await;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_slot_aba_cancel_and_reuse_does_not_corrupt_replacement_transfer(
+    ) -> UnitResult {
+        use sha2::{Digest, Sha256};
+
+        let (dir, config, _deps) = make_unit_env("aba-pending")?;
+        let session = make_dummy_session(&config, 1, "dev-aba").await?;
+
+        let sample_sha = hex::encode(Sha256::digest(b"abc"));
+        let sample_file = config.browse_root.join("aba.txt");
+        fs::write(&sample_file, b"abc")?;
+
+        // Incoming transfer ABA: reserve attempt 1, cancel, reuse same transfer_id for attempt 2.
+        let in_attempt_1 = session
+            .reserve_incoming_transfer(42)
+            .await
+            .ok_or("expected incoming attempt 1 reservation")?;
+        let _ = session.incoming_transfers.lock().await.remove(&42);
+        let in_attempt_2 = session
+            .reserve_incoming_transfer(42)
+            .await
+            .ok_or("expected incoming attempt 2 reservation")?;
+        assert_ne!(in_attempt_1, in_attempt_2);
+
+        // Stale attempt 1 failing must not remove attempt 2's Pending slot.
+        assert!(!session.abort_incoming_pending(42, in_attempt_1).await);
+        assert!(matches!(
+            session.incoming_transfers.lock().await.get(&42),
+            Some(IncomingTransferSlot::Pending { attempt_id }) if *attempt_id == in_attempt_2
+        ));
+
+        // Stale attempt 1 succeeding must not replace attempt 2's Pending slot.
+        let stale_in = IncomingFileTransfer::start(
+            &config.receive_dir,
+            42,
+            "stale.bin",
+            3,
+            sample_sha.clone(),
+        )?;
+        let rejected_stale = session
+            .finish_incoming_pending_ok(42, in_attempt_1, stale_in)
+            .await;
+        assert!(rejected_stale.is_some());
+        if let Some(transfer) = rejected_stale {
+            transfer.cancel()?;
+        }
+        assert!(matches!(
+            session.incoming_transfers.lock().await.get(&42),
+            Some(IncomingTransferSlot::Pending { attempt_id }) if *attempt_id == in_attempt_2
+        ));
+
+        // Attempt 2 succeeding transitions slot 42 to Active.
+        let fresh_in = IncomingFileTransfer::start(
+            &config.receive_dir,
+            42,
+            "fresh.bin",
+            3,
+            sample_sha,
+        )?;
+        let rejected_fresh = session
+            .finish_incoming_pending_ok(42, in_attempt_2, fresh_in)
+            .await;
+        assert!(rejected_fresh.is_none());
+        assert!(matches!(
+            session.incoming_transfers.lock().await.get(&42),
+            Some(IncomingTransferSlot::Active(_))
+        ));
+
+        // Current-attempt abort removes its own Pending slot cleanly.
+        let in_attempt_3 = session
+            .reserve_incoming_transfer(43)
+            .await
+            .ok_or("expected incoming attempt 3 reservation")?;
+        assert!(session.abort_incoming_pending(43, in_attempt_3).await);
+        assert!(!session.incoming_transfers.lock().await.contains_key(&43));
+
+        // Outgoing transfer ABA: reserve attempt 1, cancel, reuse same transfer_id for attempt 2.
+        let (out_attempt_1, out_cancel_1) = session
+            .reserve_outgoing_transfer(77)
+            .await
+            .ok_or("expected outgoing attempt 1 reservation")?;
+        let _ = session.outgoing_transfers.lock().await.remove(&77);
+        out_cancel_1.store(true, Ordering::Release);
+        let (out_attempt_2, out_cancel_2) = session
+            .reserve_outgoing_transfer(77)
+            .await
+            .ok_or("expected outgoing attempt 2 reservation")?;
+        assert_ne!(out_attempt_1, out_attempt_2);
+        assert!(!out_cancel_2.load(Ordering::Acquire));
+
+        // Stale attempt 1 failing must not remove attempt 2's Pending slot.
+        assert!(!session.abort_outgoing_pending(77, out_attempt_1).await);
+        assert!(matches!(
+            session.outgoing_transfers.lock().await.get(&77),
+            Some(OutgoingTransferSlot::Pending { attempt_id, .. }) if *attempt_id == out_attempt_2
+        ));
+
+        // Stale attempt 1 succeeding must not replace attempt 2's Pending slot.
+        let stale_out = OutgoingFileTransfer::open(&sample_file, 77, 1)?;
+        let stale_res = session
+            .finish_outgoing_pending_ok(77, out_attempt_1, &out_cancel_1, stale_out)
+            .await;
+        assert!(stale_res.is_err());
+        assert!(matches!(
+            session.outgoing_transfers.lock().await.get(&77),
+            Some(OutgoingTransferSlot::Pending { attempt_id, .. }) if *attempt_id == out_attempt_2
+        ));
+
+        // Attempt 2 succeeding transitions slot 77 to Active.
+        let fresh_out = OutgoingFileTransfer::open(&sample_file, 77, 1)?;
+        let fresh_res = session
+            .finish_outgoing_pending_ok(77, out_attempt_2, &out_cancel_2, fresh_out)
+            .await;
+        assert!(fresh_res.is_ok());
+        assert!(matches!(
+            session.outgoing_transfers.lock().await.get(&77),
+            Some(OutgoingTransferSlot::Active(_))
+        ));
+
+        // Current-attempt abort removes its own Pending slot cleanly.
+        let (out_attempt_3, _out_cancel_3) = session
+            .reserve_outgoing_transfer(78)
+            .await
+            .ok_or("expected outgoing attempt 3 reservation")?;
+        assert!(session.abort_outgoing_pending(78, out_attempt_3).await);
+        assert!(!session.outgoing_transfers.lock().await.contains_key(&78));
+
+        // Clean up active incoming transfer's .part file.
+        if let Some(IncomingTransferSlot::Active(arc)) =
+            session.incoming_transfers.lock().await.remove(&42)
+        {
+            if let Some(transfer) = arc.lock().await.take() {
+                transfer.cancel()?;
+            }
+        }
 
         let _ = session.pc.close().await;
         let _ = fs::remove_dir_all(&dir);
