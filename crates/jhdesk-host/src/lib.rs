@@ -7,6 +7,7 @@ pub mod input;
 pub mod macos;
 pub mod network;
 pub mod quality;
+pub mod rtc;
 pub mod server;
 pub mod tray;
 

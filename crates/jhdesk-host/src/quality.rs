@@ -91,6 +91,10 @@ impl AdaptiveQualityController {
         self.force_keyframe = true;
     }
 
+    pub fn take_keyframe_request(&mut self) -> bool {
+        std::mem::take(&mut self.force_keyframe)
+    }
+
     pub fn on_feedback(&mut self, fb: NetworkFeedback, now_ms: u64) -> EncoderTarget {
         let max_tier = QUALITY_LADDER.len() - 1;
         let loss_valid = fb.packet_loss_pct.is_finite();
