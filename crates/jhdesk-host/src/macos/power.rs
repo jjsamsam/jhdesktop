@@ -43,7 +43,7 @@ extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrusted() -> u8;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,11 +59,12 @@ impl PermissionStatus {
 }
 
 pub fn check_macos_permissions() -> PermissionStatus {
-    // SAFETY: `CGPreflightScreenCaptureAccess` and `AXIsProcessTrusted` are thread-safe
-    // zero-argument CoreGraphics/ApplicationServices queries returning a boolean status.
+    // SAFETY: `CGPreflightScreenCaptureAccess` is a thread-safe zero-argument CoreGraphics
+    // query returning C `_Bool` (`bool`).
     let screen_recording = unsafe { CGPreflightScreenCaptureAccess() };
-    // SAFETY: Same invariant as above; no pointers are passed or retained.
-    let accessibility = unsafe { AXIsProcessTrusted() };
+    // SAFETY: `AXIsProcessTrusted` is a thread-safe zero-argument ApplicationServices query
+    // returning Carbon `Boolean` (`unsigned char` / `u8`, not C `_Bool`); convert via `!= 0`.
+    let accessibility = unsafe { AXIsProcessTrusted() } != 0;
     PermissionStatus {
         screen_recording,
         accessibility,
