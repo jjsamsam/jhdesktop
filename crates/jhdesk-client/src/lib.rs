@@ -1,3 +1,4 @@
+pub mod input;
 pub mod platform;
 pub mod rtc;
 pub mod signaling;
