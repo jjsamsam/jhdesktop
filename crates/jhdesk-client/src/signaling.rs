@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -35,11 +36,21 @@ pub struct HostHealthInfo {
     pub tls_trusted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct PairResult {
     pub device_id: String,
     pub token: String,
     pub host_name: String,
+}
+
+impl fmt::Debug for PairResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairResult")
+            .field("device_id", &self.device_id)
+            .field("token", &"<redacted>")
+            .field("host_name", &self.host_name)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +298,22 @@ async fn connect_tls(
     }
 }
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn disarm(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 async fn https_request(
     address: &str,
     port: u16,
@@ -310,11 +337,11 @@ async fn https_request(
             .await
             .map_err(|err| ClientError::Signaling(format!("HTTP handshake failed: {err}")))?;
 
-        let driver = tokio::spawn(async move {
+        let mut driver = AbortOnDrop(Some(tokio::spawn(async move {
             if let Err(err) = conn.await {
                 tracing::debug!(error = %err, "HTTPS client connection closed");
             }
-        });
+        })));
 
         let mut builder = Request::builder()
             .method(method)
@@ -344,7 +371,9 @@ async fn https_request(
                 ClientError::Signaling(format!("failed to read HTTP response body: {err}"))
             })?;
         drop(sender);
-        let _ = driver.await;
+        if let Some(handle) = driver.disarm() {
+            let _ = handle.await;
+        }
         Ok::<_, ClientError>((status, collected.to_bytes()))
     })
     .await;

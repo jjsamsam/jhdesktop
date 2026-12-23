@@ -506,7 +506,23 @@ pub struct DesktopRtcClient {
     files_dc: Arc<RTCDataChannel>,
     video_ssrc: Arc<AtomicU32>,
     lifecycle: Arc<SessionLifecycle>,
-    signal_tasks: Mutex<Vec<JoinHandle<()>>>,
+    pc_close_started: AtomicBool,
+    signal_tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for DesktopRtcClient {
+    fn drop(&mut self) {
+        let _ = self.lifecycle.shutdown_tx.send(true);
+        self.abort_signal_tasks();
+        if !self.pc_close_started.swap(true, Ordering::AcqRel) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let pc = Arc::clone(&self.pc);
+                handle.spawn(async move {
+                    let _ = pc.close().await;
+                });
+            }
+        }
+    }
 }
 
 impl DesktopRtcClient {
@@ -675,7 +691,8 @@ impl DesktopRtcClient {
             files_dc,
             video_ssrc,
             lifecycle,
-            signal_tasks: Mutex::new(vec![ice_tx_task, ws_rx_task]),
+            pc_close_started: AtomicBool::new(false),
+            signal_tasks: std::sync::Mutex::new(vec![ice_tx_task, ws_rx_task]),
         })
     }
 
@@ -726,19 +743,26 @@ impl DesktopRtcClient {
     pub async fn disconnect(&self) -> Result<(), ClientError> {
         self.lifecycle
             .emit_disconnected_once("client disconnected".to_owned());
-
-        let tasks = {
-            let mut guard = self.signal_tasks.lock().await;
-            std::mem::take(&mut *guard)
-        };
-        for handle in tasks {
-            handle.abort();
-        }
+        self.abort_signal_tasks();
+        self.pc_close_started.store(true, Ordering::Release);
 
         self.pc
             .close()
             .await
             .map_err(|err| ClientError::WebRtc(format!("failed to close peer connection: {err}")))
+    }
+
+    fn abort_signal_tasks(&self) {
+        let tasks = {
+            let mut guard = self
+                .signal_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in tasks {
+            handle.abort();
+        }
     }
 }
 

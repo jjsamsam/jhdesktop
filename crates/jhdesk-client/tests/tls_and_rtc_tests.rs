@@ -348,6 +348,12 @@ async fn pair_and_connect_end_to_end_against_real_jhdesk_host_and_halts_on_revok
     assert_eq!(paired.host_name, "e2e-test-host");
     assert!(!paired.device_id.is_empty());
     assert!(!paired.token.is_empty());
+    let paired_debug = format!("{paired:?}");
+    assert!(
+        !paired_debug.contains(&paired.token),
+        "PairResult Debug output must not expose bearer token"
+    );
+    assert!(paired_debug.contains("<redacted>"));
 
     let host = SavedHost {
         host_id: "host-e2e".to_owned(),
@@ -423,6 +429,34 @@ async fn pair_and_connect_end_to_end_against_real_jhdesk_host_and_halts_on_revok
 
     client.request_keyframe().await?;
     client.disconnect().await?;
+
+    // Dropping DesktopRtcClient without calling disconnect() shuts down tasks and closes PC.
+    let (drop_tx, mut drop_rx) = mpsc::unbounded_channel();
+    let drop_client =
+        DesktopRtcClient::connect(&host, &paired.token, VideoCodec::H264, drop_tx).await?;
+    timeout(Duration::from_secs(5), async {
+        while let Some(ev) = drop_rx.recv().await {
+            if matches!(ev, ClientConnectionEvent::Connected) {
+                return Ok::<(), ClientError>(());
+            }
+        }
+        Err(ClientError::WebRtc(
+            "drop test client closed before connecting".to_owned(),
+        ))
+    })
+    .await??;
+    drop(drop_client);
+    timeout(Duration::from_secs(5), async {
+        while let Some(ev) = drop_rx.recv().await {
+            if matches!(ev, ClientConnectionEvent::Disconnected { .. }) {
+                return Ok::<(), ClientError>(());
+            }
+        }
+        Err(ClientError::WebRtc(
+            "dropping client did not close peer connection".to_owned(),
+        ))
+    })
+    .await??;
 
     // Open a signaling WS while still paired, then revoke mid-session and confirm
     // the server's "device revoked" WS error frame maps to ClientError::AuthRevoked.
