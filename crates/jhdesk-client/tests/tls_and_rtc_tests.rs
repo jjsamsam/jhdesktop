@@ -619,3 +619,70 @@ fn h264_and_hevc_rtp_depacketizer_reassembles_fragmented_nals_into_annex_b() -> 
 
     Ok(())
 }
+
+#[tokio::test]
+async fn aborting_inflight_connect_exits_cleanly_without_hanging() -> TestResult {
+    use futures_util::StreamExt;
+    use tokio::sync::oneshot;
+
+    let (cert_pem, key_pem, fp) = generate_self_signed_cert()?;
+    let acceptor = build_test_acceptor(&cert_pem, &key_pem)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let (offer_seen_tx, offer_seen_rx) = oneshot::channel::<()>();
+
+    // Hold the signaling WebSocket open after receiving the Offer so connect stalls inside
+    // wait_for_sdp_answer() after wire_video_track and set_local_description have already run.
+    let server_task = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(tls) = acceptor.accept(tcp).await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else {
+            return;
+        };
+        if let Some(Ok(_offer_frame)) = ws.next().await {
+            let _ = offer_seen_tx.send(());
+        }
+        // Keep socket alive until aborted.
+        let _ = ws.next().await;
+    });
+
+    let host = SavedHost {
+        host_id: "abort-test".to_owned(),
+        name: "Abort Test".to_owned(),
+        address: "127.0.0.1".to_owned(),
+        port,
+        tls_fingerprint_sha256: Some(fp),
+        keymap: KeyMapConfig {
+            preset: KeyMapPreset::WindowsHabit,
+            custom_overrides: std::collections::BTreeMap::new(),
+            korean_toggle: KoreanToggleTarget::CtrlSpace,
+        },
+        natural_scroll: false,
+        fit_mode: FitMode::Fit,
+        ungrab_chord: UngrabChord::macos_default(),
+        receive_dir: None,
+    };
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let connect_task = tokio::spawn(async move {
+        DesktopRtcClient::connect(&host, "test-token", VideoCodec::H264, event_tx).await
+    });
+
+    // Wait until the Offer was actually transmitted (guaranteeing wire_video_track already ran).
+    timeout(Duration::from_secs(5), offer_seen_rx).await??;
+
+    // Abort mid-negotiation and verify cancellation finishes promptly without hanging.
+    connect_task.abort();
+    let join_res = timeout(Duration::from_secs(2), connect_task).await?;
+    assert!(join_res.is_err());
+
+    // Give ConnectCleanupGuard's spawned pc.close() a moment to finish cleanly.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server_task.abort();
+    let _ = server_task.await;
+    Ok(())
+}

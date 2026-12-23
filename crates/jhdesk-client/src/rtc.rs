@@ -510,6 +510,46 @@ pub struct DesktopRtcClient {
     signal_tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
 }
 
+struct ConnectCleanupGuard {
+    pc: Option<Arc<RTCPeerConnection>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl ConnectCleanupGuard {
+    fn new(pc: Arc<RTCPeerConnection>, shutdown_tx: watch::Sender<bool>) -> Self {
+        Self {
+            pc: Some(pc),
+            shutdown_tx: Some(shutdown_tx),
+            tasks: Vec::new(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pc = None;
+        self.shutdown_tx = None;
+        self.tasks.clear();
+    }
+}
+
+impl Drop for ConnectCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(true);
+        }
+        for handle in std::mem::take(&mut self.tasks) {
+            handle.abort();
+        }
+        if let Some(pc) = self.pc.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = pc.close().await;
+                });
+            }
+        }
+    }
+}
+
 impl Drop for DesktopRtcClient {
     fn drop(&mut self) {
         let _ = self.lifecycle.shutdown_tx.send(true);
@@ -552,6 +592,8 @@ impl DesktopRtcClient {
             disconnected_emitted: AtomicBool::new(false),
             shutdown_tx,
         });
+        let mut cleanup_guard =
+            ConnectCleanupGuard::new(Arc::clone(&pc), lifecycle.shutdown_tx.clone());
         let video_ssrc = Arc::new(AtomicU32::new(0));
         let last_pli_at = Arc::new(Mutex::new(None::<Instant>));
 
@@ -675,6 +717,7 @@ impl DesktopRtcClient {
         let (ws_tx, input_dc, control_dc, files_dc) = match setup_res {
             Ok(parts) => parts,
             Err(err) => {
+                cleanup_guard.disarm();
                 let _ = lifecycle.shutdown_tx.send(true);
                 let _ = pc.close().await;
                 return Err(err);
@@ -683,6 +726,7 @@ impl DesktopRtcClient {
 
         let ice_tx_task = spawn_local_ice_forwarder(ws_tx, local_ice_rx, shutdown_rx.clone());
         let ws_rx_task = spawn_signal_reader(ws_rx, Arc::clone(&pc), Arc::clone(&lifecycle), shutdown_rx);
+        cleanup_guard.disarm();
 
         Ok(Self {
             pc,
@@ -891,13 +935,13 @@ fn wire_video_track(
     last_pli_at: Arc<Mutex<Option<Instant>>>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    let pc_for_pli = Arc::clone(pc);
+    let pc_weak_outer = Arc::downgrade(pc);
     pc.on_track(Box::new(move |track: Arc<TrackRemote>, _, _| {
         let ssrc_slot = Arc::clone(&video_ssrc);
         let life = Arc::clone(&lifecycle);
         let ctrl = Arc::clone(&control_dc);
         let pli_gate = Arc::clone(&last_pli_at);
-        let pc_weak = Arc::downgrade(&pc_for_pli);
+        let pc_weak = pc_weak_outer.clone();
         let mut shutdown = shutdown_rx.clone();
 
         Box::pin(async move {
@@ -908,8 +952,8 @@ fn wire_video_track(
 
             loop {
                 tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
                             break;
                         }
                     }
@@ -1095,8 +1139,8 @@ fn spawn_local_ice_forwarder(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -1124,8 +1168,8 @@ fn spawn_signal_reader(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
