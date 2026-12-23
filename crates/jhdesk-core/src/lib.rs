@@ -1,0 +1,21 @@
+#![forbid(unsafe_code)]
+
+pub mod protocol;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CoreError {
+    #[error("invalid frame")]
+    InvalidFrame,
+    #[error("unsupported protocol version: {0}")]
+    UnsupportedVersion(u16),
+    #[error("payload too large")]
+    PayloadTooLarge,
+    #[error("authentication failed")]
+    AuthFailed,
+    #[error("path rejected")]
+    PathRejected,
+    #[error("io error: {0}")]
+    Io(String),
+    #[error("serialization error: {0}")]
+    Serialization(String),
+}
