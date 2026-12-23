@@ -325,7 +325,9 @@ impl KeyboardCaptureController {
             };
         }
 
-        self.local_pressed_keys.remove(&code);
+        if !self.local_pressed_keys.remove(&code) {
+            return HookDecision::PassToLocalOs;
+        }
         match self.keymap.map_key(code, false) {
             MappedAction::Key {
                 code: mapped,
@@ -460,6 +462,9 @@ pub fn project_window_pointer_to_normalized(
 }
 
 pub trait PlatformKeyboardHook: Send {
+    fn is_available(&self) -> bool {
+        true
+    }
     fn set_active(&self, active: bool);
     fn set_target_window_handle(&self, hwnd: usize);
     fn update_keymap(&self, keymap: KeyMapConfig);
@@ -469,6 +474,9 @@ pub trait PlatformKeyboardHook: Send {
 pub struct NoopKeyboardHook;
 
 impl PlatformKeyboardHook for NoopKeyboardHook {
+    fn is_available(&self) -> bool {
+        false
+    }
     fn set_active(&self, _active: bool) {}
     fn set_target_window_handle(&self, _hwnd: usize) {}
     fn update_keymap(&self, _keymap: KeyMapConfig) {}

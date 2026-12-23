@@ -1017,12 +1017,15 @@ fn wire_data_channels(
     }
 
     {
-        let dc_for_open = Arc::clone(control_dc);
+        let dc_weak = Arc::downgrade(control_dc);
         let life_for_open = Arc::clone(&lifecycle);
         control_dc.on_open(Box::new(move || {
-            let dc = Arc::clone(&dc_for_open);
+            let dc_weak = dc_weak.clone();
             let life = Arc::clone(&life_for_open);
             Box::pin(async move {
+                let Some(dc) = dc_weak.upgrade() else {
+                    return;
+                };
                 let hello = ControlMessage::Hello {
                     client_name: "jhdesk-client".to_owned(),
                     preferred_codec: Some(preferred_codec.as_str().to_owned()),

@@ -56,6 +56,7 @@ pub const FILES_CHANNEL_LABEL: &str = "files";
 
 pub const FILE_BACKPRESSURE_HIGH_WATER: usize = 256 * 1024;
 const FILE_BACKPRESSURE_LOW_WATER: usize = 128 * 1024;
+const DEFAULT_UPLOAD_INITIAL_CREDITS: u32 = 8;
 const DEFAULT_DOWNLOAD_INITIAL_CREDITS: u32 = 8;
 const UPLOAD_WINDOW_CREDIT_BATCH: u32 = 1;
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -1400,11 +1401,23 @@ async fn handle_file_control(
 
             match started {
                 Ok(Ok(transfer)) => {
-                    if let Some(transfer) = session
+                    match session
                         .finish_incoming_pending_ok(transfer_id, attempt_id, transfer)
                         .await
                     {
-                        cancel_incoming_blocking(transfer, "cancelled_during_start").await;
+                        None => {
+                            session
+                                .send_control(&ControlMessage::FileControl(
+                                    FileControlMessage::WindowCredit {
+                                        transfer_id,
+                                        credits: DEFAULT_UPLOAD_INITIAL_CREDITS,
+                                    },
+                                ))
+                                .await;
+                        }
+                        Some(transfer) => {
+                            cancel_incoming_blocking(transfer, "cancelled_during_start").await;
+                        }
                     }
                 }
                 Ok(Err(err)) => {

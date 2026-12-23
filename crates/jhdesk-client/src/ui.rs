@@ -20,6 +20,8 @@ use crate::rtc::VideoCodec;
 use crate::store::{SavedHost, UngrabChord};
 
 pub const DEFAULT_HOST_PORT: u16 = 8443;
+pub const KEYBOARD_HOOK_PERMISSION_NOTICE: &str =
+    "OS keyboard hook unavailable. Grant Accessibility / OS keyboard hook permission to capture system shortcuts (Cmd+Tab, Alt+Tab, Win). Standard typing still works while focused.";
 const TOP_HOVER_ZONE_PX: f32 = 44.0;
 const SHA256_HEX_LEN: usize = 64;
 
@@ -163,6 +165,7 @@ pub struct ClientUiState {
     pub active_display_id: Option<u32>,
     pub fit_mode: FitMode,
     pub quality_stats: Option<QualityStats>,
+    pub keyboard_hook_available: bool,
     pub keyboard_captured: bool,
     pub toolbar_visible: bool,
     pub keymap_drawer_open: bool,
@@ -383,6 +386,7 @@ impl ClientUiState {
             active_display_id: None,
             fit_mode,
             quality_stats: None,
+            keyboard_hook_available: true,
             keyboard_captured: false,
             toolbar_visible: false,
             keymap_drawer_open: false,
@@ -604,6 +608,11 @@ impl ClientUiState {
             }
             UiAction::SetKeyboardCapture(active) => {
                 if active && self.session_status != SessionStatus::Connected {
+                    return Vec::new();
+                }
+                if active && !self.keyboard_hook_available {
+                    self.keyboard_captured = false;
+                    self.status_notice = Some(KEYBOARD_HOOK_PERMISSION_NOTICE.to_owned());
                     return Vec::new();
                 }
                 self.keyboard_captured = active;
@@ -1394,6 +1403,27 @@ fn render_active_session(
     if state.file_drawer_open {
         render_file_drawer(ctx, state, actions);
     }
+    if !state.keyboard_hook_available {
+        egui::TopBottomPanel::top("jhdesk_hook_unavailable_banner")
+            .frame(
+                Frame::side_top_panel(&ctx.style())
+                    .fill(Color32::from_rgba_unmultiplied(
+                        ACCENT_AMBER.r(),
+                        ACCENT_AMBER.g(),
+                        ACCENT_AMBER.b(),
+                        32,
+                    ))
+                    .stroke(Stroke::new(1.0, ACCENT_AMBER))
+                    .inner_margin(Margin::symmetric(12, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(KEYBOARD_HOOK_PERMISSION_NOTICE)
+                        .color(TEXT_PRIMARY)
+                        .size(12.0),
+                );
+            });
+    }
 
     let mut canvas_info = None;
     egui::CentralPanel::default()
@@ -1574,7 +1604,9 @@ fn render_hover_toolbar(
                         }
 
                         ui.separator();
-                        let cap_label = if state.keyboard_captured {
+                        let cap_label = if !state.keyboard_hook_available {
+                            "Capture Unavailable".to_owned()
+                        } else if state.keyboard_captured {
                             format!(
                                 "Keys Captured ({})",
                                 format_ungrab_chord(&state.active_ungrab_chord)
@@ -1582,11 +1614,13 @@ fn render_hover_toolbar(
                         } else {
                             "Capture Keys".to_owned()
                         };
-                        let cap_btn = egui::Button::new(cap_label).fill(if state.keyboard_captured {
-                            ACCENT_BLUE
-                        } else {
-                            BG_CARD
-                        });
+                        let cap_btn = egui::Button::new(cap_label).fill(
+                            if state.keyboard_hook_available && state.keyboard_captured {
+                                ACCENT_BLUE
+                            } else {
+                                BG_CARD
+                            },
+                        );
                         if ui.add(cap_btn).clicked() {
                             actions.push(UiAction::SetKeyboardCapture(!state.keyboard_captured));
                         }

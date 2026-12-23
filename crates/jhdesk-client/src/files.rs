@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
 
 use jhdesk_core::file_transfer::{
     IncomingFileTransfer, OutgoingFileTransfer, FILE_FLAG_LAST_CHUNK,
@@ -19,11 +18,9 @@ use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
 use crate::rtc::DesktopRtcClient;
 use crate::ClientError;
 
-const INITIAL_UPLOAD_CREDITS: u32 = 1;
+const INITIAL_UPLOAD_CREDITS: u32 = 0;
 const DOWNLOAD_CREDIT_BATCH: u32 = 1;
-// jhdesk-host processes UploadStart asynchronously on the control channel without sending an
-// initial WindowCredit and drops chunks arriving while the host slot is still Pending.
-const UPLOAD_START_SETTLE_DELAY: Duration = Duration::from_millis(50);
+const MAX_EARLY_DOWNLOAD_CHUNKS: usize = 16;
 
 pub type TransportFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -134,6 +131,7 @@ enum UploadSlot {
 enum DownloadSlot {
     Pending {
         cancelled: Arc<AtomicBool>,
+        early_chunks: Vec<FileChunkFrame>,
     },
     Active {
         transfer: Arc<AsyncMutex<Option<IncomingFileTransfer>>>,
@@ -512,32 +510,86 @@ impl DesktopFileManager {
 
     pub async fn handle_file_chunk(&self, frame: FileChunkFrame) {
         let transfer_id = frame.transfer_id;
-        let is_last = (frame.flags & FILE_FLAG_LAST_CHUNK) != 0;
 
-        let (transfer_arc, cancelled) = {
-            let guard = match self.inner.state.lock() {
+        enum ChunkTarget {
+            Buffered,
+            EarlyOverflow(Arc<AtomicBool>),
+            Active(
+                Arc<AsyncMutex<Option<IncomingFileTransfer>>>,
+                Arc<AtomicBool>,
+                FileChunkFrame,
+            ),
+            Ignore,
+        }
+
+        let target = {
+            let mut guard = match self.inner.state.lock() {
                 Ok(g) => g,
                 Err(_) => return,
             };
             if guard.cancelled_ids.contains(&transfer_id) {
-                return;
-            }
-            match guard.downloads.get(&transfer_id) {
-                Some(DownloadSlot::Active {
-                    transfer,
-                    cancelled,
-                }) if !cancelled.load(Ordering::Acquire) => {
-                    (Arc::clone(transfer), Arc::clone(cancelled))
+                ChunkTarget::Ignore
+            } else {
+                match guard.downloads.get_mut(&transfer_id) {
+                    Some(DownloadSlot::Pending {
+                        cancelled,
+                        early_chunks,
+                    }) if !cancelled.load(Ordering::Acquire) => {
+                        if early_chunks.len() >= MAX_EARLY_DOWNLOAD_CHUNKS {
+                            ChunkTarget::EarlyOverflow(Arc::clone(cancelled))
+                        } else {
+                            early_chunks.push(frame);
+                            ChunkTarget::Buffered
+                        }
+                    }
+                    Some(DownloadSlot::Active {
+                        transfer,
+                        cancelled,
+                    }) if !cancelled.load(Ordering::Acquire) => {
+                        ChunkTarget::Active(Arc::clone(transfer), Arc::clone(cancelled), frame)
+                    }
+                    _ => ChunkTarget::Ignore,
                 }
-                _ => return,
             }
         };
 
-        let mut transfer_guard = transfer_arc.lock_owned().await;
+        let (transfer_arc, cancelled, frame) = match target {
+            ChunkTarget::Buffered | ChunkTarget::Ignore => return,
+            ChunkTarget::EarlyOverflow(cancelled) => {
+                cancelled.store(true, Ordering::Release);
+                self.fail_pending_download(
+                    transfer_id,
+                    &cancelled,
+                    format!(
+                        "download exceeded early chunk buffer limit ({MAX_EARLY_DOWNLOAD_CHUNKS})"
+                    ),
+                )
+                .await;
+                return;
+            }
+            ChunkTarget::Active(transfer, cancelled, frame) => (transfer, cancelled, frame),
+        };
+
+        let transfer_guard = transfer_arc.lock_owned().await;
+        let _ = self
+            .process_active_download_chunk(transfer_id, transfer_guard, &cancelled, frame)
+            .await;
+    }
+
+    /// Writes a single chunk for an active download, returning `Ok(None)` if the transfer finished
+    /// or stopped (failed/cancelled) and no further buffered chunks should be processed.
+    async fn process_active_download_chunk(
+        &self,
+        transfer_id: u64,
+        mut transfer_guard: tokio::sync::OwnedMutexGuard<Option<IncomingFileTransfer>>,
+        cancelled: &Arc<AtomicBool>,
+        frame: FileChunkFrame,
+    ) -> Option<tokio::sync::OwnedMutexGuard<Option<IncomingFileTransfer>>> {
         if cancelled.load(Ordering::Acquire) || transfer_guard.is_none() {
-            return;
+            return None;
         }
 
+        let is_last = (frame.flags & FILE_FLAG_LAST_CHUNK) != 0;
         let seq = frame.seq;
         let payload = frame.payload;
         let write_res = tokio::task::spawn_blocking(move || {
@@ -553,32 +605,30 @@ impl DesktopFileManager {
             Err(err) => {
                 self.fail_active_download(
                     transfer_id,
-                    &cancelled,
+                    cancelled,
                     None,
                     format!("download write task failed: {err}"),
                 )
                 .await;
-                return;
+                return None;
             }
         };
 
-        let Some(write_outcome) = outcome_opt else {
-            return;
-        };
+        let outcome = outcome_opt?;
 
-        let bytes_written = match write_outcome {
+        let bytes_written = match outcome {
             Ok(bytes) => bytes,
             Err(err) => {
                 let maybe_transfer = transfer_guard.take();
                 drop(transfer_guard);
                 self.fail_active_download(
                     transfer_id,
-                    &cancelled,
+                    cancelled,
                     maybe_transfer,
                     err.to_string(),
                 )
                 .await;
-                return;
+                return None;
             }
         };
 
@@ -596,7 +646,7 @@ impl DesktopFileManager {
             let still_active = {
                 let mut guard = match self.inner.state.lock() {
                     Ok(g) => g,
-                    Err(_) => return,
+                    Err(_) => return None,
                 };
                 if guard.cancelled_ids.contains(&transfer_id) || cancelled.load(Ordering::Acquire) {
                     guard.downloads.remove(&transfer_id);
@@ -605,19 +655,17 @@ impl DesktopFileManager {
                     matches!(
                         guard.downloads.remove(&transfer_id),
                         Some(DownloadSlot::Active { cancelled: current, .. })
-                            if Arc::ptr_eq(&current, &cancelled)
+                            if Arc::ptr_eq(&current, cancelled)
                     )
                 }
             };
 
-            let Some(transfer) = transfer_guard.take() else {
-                return;
-            };
+            let transfer = transfer_guard.take()?;
             drop(transfer_guard);
 
             if !still_active {
                 cancel_incoming_blocking(transfer, "cancelled_before_finish").await;
-                return;
+                return None;
             }
 
             let finish_res = tokio::task::spawn_blocking(move || transfer.finish()).await;
@@ -644,7 +692,10 @@ impl DesktopFileManager {
                     );
                 }
             }
-        } else if !cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+
+        if !cancelled.load(Ordering::Acquire) {
             let _ = self
                 .inner
                 .transport
@@ -656,6 +707,7 @@ impl DesktopFileManager {
                 ))
                 .await;
         }
+        Some(transfer_guard)
     }
 
     /// Cancels all pending and active transfers and deletes any in-flight `.part` files.
@@ -716,7 +768,7 @@ impl DesktopFileManager {
 
         for slot in downloads {
             match slot {
-                DownloadSlot::Pending { cancelled } => {
+                DownloadSlot::Pending { cancelled, .. } => {
                     cancelled.store(true, Ordering::Release);
                 }
                 DownloadSlot::Active {
@@ -774,6 +826,7 @@ impl DesktopFileManager {
                     transfer_id,
                     DownloadSlot::Pending {
                         cancelled: Arc::clone(&cancelled),
+                        early_chunks: Vec::new(),
                     },
                 );
                 if let Some(progress) = guard.progress.get_mut(&transfer_id) {
@@ -819,11 +872,11 @@ impl DesktopFileManager {
             }
         };
 
-        let rejected_transfer = match self.inner.state.lock() {
+        let install_outcome = match self.inner.state.lock() {
             Ok(mut guard) => {
                 let same_pending = matches!(
                     guard.downloads.get(&transfer_id),
-                    Some(DownloadSlot::Pending { cancelled: current })
+                    Some(DownloadSlot::Pending { cancelled: current, .. })
                         if Arc::ptr_eq(current, &cancelled)
                 );
                 if guard.cancelled_ids.contains(&transfer_id)
@@ -833,23 +886,50 @@ impl DesktopFileManager {
                     if same_pending {
                         guard.downloads.remove(&transfer_id);
                     }
-                    Some(transfer)
+                    Err(transfer)
                 } else {
+                    let early_chunks = match guard.downloads.remove(&transfer_id) {
+                        Some(DownloadSlot::Pending { early_chunks, .. }) => early_chunks,
+                        _ => Vec::new(),
+                    };
+                    let transfer_arc = Arc::new(AsyncMutex::new(Some(transfer)));
+                    // Acquire the fresh AsyncMutex before dropping the state lock so any chunk
+                    // arriving right after Active is installed queues strictly behind early_chunks.
+                    let locked_guard = if early_chunks.is_empty() {
+                        None
+                    } else {
+                        Arc::clone(&transfer_arc).try_lock_owned().ok()
+                    };
                     guard.downloads.insert(
                         transfer_id,
                         DownloadSlot::Active {
-                            transfer: Arc::new(AsyncMutex::new(Some(transfer))),
-                            cancelled,
+                            transfer: transfer_arc,
+                            cancelled: Arc::clone(&cancelled),
                         },
                     );
-                    None
+                    Ok((early_chunks, locked_guard))
                 }
             }
-            Err(_) => Some(transfer),
+            Err(_) => Err(transfer),
         };
 
-        if let Some(transfer) = rejected_transfer {
-            cancel_incoming_blocking(transfer, "cancelled_during_start").await;
+        let (early_chunks, mut transfer_guard_opt) = match install_outcome {
+            Ok(pair) => pair,
+            Err(transfer) => {
+                cancel_incoming_blocking(transfer, "cancelled_during_start").await;
+                return;
+            }
+        };
+
+        if !early_chunks.is_empty() {
+            for frame in early_chunks {
+                let Some(guard) = transfer_guard_opt.take() else {
+                    break;
+                };
+                transfer_guard_opt = self
+                    .process_active_download_chunk(transfer_id, guard, &cancelled, frame)
+                    .await;
+            }
         }
     }
 
@@ -866,7 +946,7 @@ impl DesktopFileManager {
             };
             let same_pending = matches!(
                 guard.downloads.get(&transfer_id),
-                Some(DownloadSlot::Pending { cancelled: current })
+                Some(DownloadSlot::Pending { cancelled: current, .. })
                     if Arc::ptr_eq(current, cancelled)
             );
             if same_pending {
@@ -988,7 +1068,7 @@ impl DesktopFileManager {
 
         if let Some(slot) = download_slot {
             match slot {
-                DownloadSlot::Pending { cancelled } => {
+                DownloadSlot::Pending { cancelled, .. } => {
                     cancelled.store(true, Ordering::Release);
                 }
                 DownloadSlot::Active {
@@ -1046,7 +1126,7 @@ impl DesktopFileManager {
 
         if let Some(slot) = download_slot {
             match slot {
-                DownloadSlot::Pending { cancelled } => {
+                DownloadSlot::Pending { cancelled, .. } => {
                     cancelled.store(true, Ordering::Release);
                 }
                 DownloadSlot::Active {
@@ -1070,16 +1150,6 @@ async fn pump_outgoing_upload(
     cancelled: Arc<AtomicBool>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    tokio::select! {
-        _ = tokio::time::sleep(UPLOAD_START_SETTLE_DELAY) => {}
-        changed = cancel_rx.changed() => {
-            if changed.is_err() || *cancel_rx.borrow() {
-                drop_outgoing_arc(transfer_arc).await;
-                return;
-            }
-        }
-    }
-
     loop {
         if cancelled.load(Ordering::Acquire) || *cancel_rx.borrow() {
             break;

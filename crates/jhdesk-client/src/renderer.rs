@@ -112,6 +112,25 @@ pub struct ValidatedFrameLayout {
     pub uv_plane_len: usize,
 }
 
+/// Validates decoded frame dimensions against the active GPU device's `max_texture_dimension_2d`.
+pub fn validate_frame_dimensions(
+    width: u32,
+    height: u32,
+    max_dim: u32,
+) -> Result<(), ClientError> {
+    if width == 0 || height == 0 {
+        return Err(ClientError::Decoder(
+            "decoded frame has zero dimensions".to_owned(),
+        ));
+    }
+    if width > max_dim || height > max_dim {
+        return Err(ClientError::Decoder(format!(
+            "decoded frame dimensions {width}x{height} exceed GPU max_texture_dimension_2d ({max_dim})"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates frame dimensions, strides, and backing buffer lengths using checked arithmetic.
 pub fn validate_frame_buffer(frame: &DecodedFrame) -> Result<ValidatedFrameLayout, ClientError> {
     if frame.width == 0 || frame.height == 0 {
@@ -349,6 +368,8 @@ impl VideoTextureRenderer {
         let layout = validate_frame_buffer(frame)?;
         let device = &render_state.device;
         let queue = &render_state.queue;
+        let max_dim = device.limits().max_texture_dimension_2d;
+        validate_frame_dimensions(layout.width, layout.height, max_dim)?;
         let frame_size = (layout.width, layout.height);
 
         self.ensure_output_target(render_state, frame_size);

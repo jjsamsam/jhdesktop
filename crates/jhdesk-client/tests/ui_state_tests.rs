@@ -5,15 +5,17 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use eframe::wgpu;
-use jhdesk_client::input::{project_window_pointer_to_normalized, ViewportRect};
+use jhdesk_client::input::{
+    project_window_pointer_to_normalized, NoopKeyboardHook, PlatformKeyboardHook, ViewportRect,
+};
 use jhdesk_client::renderer::{
-    compute_video_draw_rect, validate_frame_buffer, BGRA_INPUT_FORMAT, NV12_TO_RGBA_WGSL,
-    OUTPUT_FORMAT,
+    compute_video_draw_rect, validate_frame_buffer, validate_frame_dimensions, BGRA_INPUT_FORMAT,
+    NV12_TO_RGBA_WGSL, OUTPUT_FORMAT,
 };
 use jhdesk_client::store::{SavedHost, UngrabChord};
 use jhdesk_client::ui::{
     default_keymap, format_ungrab_chord, ClientUiState, PointerButtonTracker, SessionEventGate,
-    SessionStatus, UiAction, UiEffect,
+    SessionStatus, UiAction, UiEffect, KEYBOARD_HOOK_PERMISSION_NOTICE,
 };
 use jhdesk_client::video::{DecodedFrame, PixelFormat};
 use jhdesk_core::keymap::{KeyMapConfig, KeyMapPreset, KoreanToggleTarget};
@@ -489,4 +491,36 @@ fn pointer_button_tracker_releases_held_buttons_outside_video_rect() {
         ]
     );
     assert!(tracker.release_all().is_empty());
+}
+
+#[test]
+fn unavailable_keyboard_hook_refuses_capture_and_surfaces_permission_notice() {
+    assert!(!NoopKeyboardHook.is_available());
+
+    let host = sample_host("host-1", "Home Mac", "home.example.ts.net", None);
+    let mut state = ClientUiState::new(vec![host]);
+    state.keyboard_hook_available = false;
+
+    let _ = state.apply_action(UiAction::ConnectHost {
+        host_id: "host-1".to_owned(),
+    });
+    let _ = state.apply_action(UiAction::SessionConnected);
+
+    let effects = state.apply_action(UiAction::SetKeyboardCapture(true));
+    assert!(effects.is_empty());
+    assert!(!state.keyboard_captured);
+    assert_eq!(
+        state.status_notice.as_deref(),
+        Some(KEYBOARD_HOOK_PERMISSION_NOTICE)
+    );
+}
+
+#[test]
+fn validate_frame_dimensions_enforces_gpu_max_texture_limit() {
+    assert!(validate_frame_dimensions(0, 1080, 8192).is_err());
+    assert!(validate_frame_dimensions(1920, 0, 8192).is_err());
+    assert!(validate_frame_dimensions(8192, 8192, 8192).is_ok());
+    assert!(validate_frame_dimensions(1920, 1080, 8192).is_ok());
+    assert!(validate_frame_dimensions(8193, 1080, 8192).is_err());
+    assert!(validate_frame_dimensions(1920, 8193, 8192).is_err());
 }

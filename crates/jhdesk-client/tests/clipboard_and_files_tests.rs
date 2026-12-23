@@ -342,9 +342,18 @@ async fn desktop_file_manager_uploads_32kib_chunks_downloads_with_sha256_and_cle
         })
         .await?;
 
-    // First chunk arrives automatically (1 initial credit); further chunks wait for WindowCredit.
-    transport.wait_for_chunks(1).await?;
+    // Uploads start with 0 credits and wait for the host's initial WindowCredit.
     tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(transport.chunks()?.len(), 0);
+
+    manager
+        .handle_file_control(FileControlMessage::WindowCredit {
+            transfer_id: upload_id,
+            credits: 1,
+        })
+        .await;
+    transport.wait_for_chunks(1).await?;
+    tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(transport.chunks()?.len(), 1);
 
     let mut reassembled = Vec::new();
@@ -667,7 +676,7 @@ async fn early_transfer_complete_ignores_pending_upload_and_stops_active_pump() 
         .ok_or("missing active upload progress")?;
     assert_eq!(active_after.state, TransferState::Active);
 
-    // TransferComplete while pump is in settle delay marks Completed and stops pump cleanly.
+    // TransferComplete while pump is waiting on initial WindowCredit marks Completed and stops pump cleanly.
     manager
         .handle_file_control(FileControlMessage::TransferComplete {
             transfer_id: upload_id_1,
@@ -681,7 +690,7 @@ async fn early_transfer_complete_ignores_pending_upload_and_stops_active_pump() 
     assert_eq!(done_1.state, TransferState::Completed);
     assert_eq!(done_1.bytes_done, upload_data.len() as u64);
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
     manager
         .handle_file_control(FileControlMessage::WindowCredit {
             transfer_id: upload_id_1,
@@ -693,6 +702,12 @@ async fn early_transfer_complete_ignores_pending_upload_and_stops_active_pump() 
 
     // TransferComplete while pump is waiting on WindowCredit exits cleanly with no extra chunks.
     let upload_id_2 = manager.enqueue_upload(upload_path).await?;
+    manager
+        .handle_file_control(FileControlMessage::WindowCredit {
+            transfer_id: upload_id_2,
+            credits: 1,
+        })
+        .await;
     transport.wait_for_chunks(1).await?;
     manager
         .handle_file_control(FileControlMessage::TransferComplete {
@@ -715,6 +730,112 @@ async fn early_transfer_complete_ignores_pending_upload_and_stops_active_pump() 
         .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(transport.chunks()?.len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn early_download_chunks_buffer_while_pending_and_flush_in_order() -> TestResult {
+    let dir = TempDir::new("early-dl-chunks")?;
+    let recv_dir = dir.path.join("recv");
+    fs::create_dir_all(&recv_dir)?;
+
+    let payload_0 = deterministic_bytes(DEFAULT_OUTGOING_CHUNK_BYTES, 13, 1);
+    let payload_1 = deterministic_bytes(512, 29, 7);
+    let mut full = Vec::with_capacity(payload_0.len() + payload_1.len());
+    full.extend_from_slice(&payload_0);
+    full.extend_from_slice(&payload_1);
+    let full_sha = sha256_hex(&full);
+
+    let transport = Arc::new(MockTransport::new());
+    let manager = DesktopFileManager::new(
+        Arc::clone(&transport) as Arc<dyn FileTransport>,
+        recv_dir.clone(),
+    );
+
+    let dl_id = manager.request_download("dir/early.bin".to_owned()).await?;
+    // Poll DownloadStart once so DownloadSlot::Pending is installed while spawn_blocking runs.
+    let mut start_fut = Box::pin(manager.handle_file_control(FileControlMessage::DownloadStart {
+        transfer_id: dl_id,
+        filename: "early.bin".to_owned(),
+        total_bytes: full.len() as u64,
+        sha256_hex: full_sha.clone(),
+    }));
+    assert!(matches!(futures_util::poll!(&mut start_fut), std::task::Poll::Pending));
+
+    // Deliver chunk 0 and final chunk 1 on "files" before DownloadSlot::Active is installed.
+    manager
+        .handle_file_chunk(FileChunkFrame {
+            transfer_id: dl_id,
+            seq: 0,
+            flags: 0,
+            payload: payload_0,
+        })
+        .await;
+    manager
+        .handle_file_chunk(FileChunkFrame {
+            transfer_id: dl_id,
+            seq: 1,
+            flags: FILE_FLAG_LAST_CHUNK,
+            payload: payload_1,
+        })
+        .await;
+
+    // Completing DownloadStart flushes buffered chunks in order and commits the verified file.
+    start_fut.await;
+    let progress = manager
+        .progress_snapshot()
+        .into_iter()
+        .find(|p| p.transfer_id == dl_id)
+        .ok_or("missing early download progress")?;
+    assert_eq!(progress.state, TransferState::Completed);
+    assert_eq!(progress.bytes_done, full.len() as u64);
+    let written = fs::read(recv_dir.join("early.bin"))?;
+    assert_eq!(sha256_hex(&written), full_sha);
+    assert!(list_part_files(&recv_dir)?.is_empty());
+
+    let credit_count = transport
+        .controls()?
+        .iter()
+        .filter(|msg| {
+            matches!(
+                msg,
+                ControlMessage::FileControl(FileControlMessage::WindowCredit {
+                    transfer_id,
+                    credits: 1,
+                }) if *transfer_id == dl_id
+            )
+        })
+        .count();
+    assert_eq!(credit_count, 1);
+
+    // Cancelling while Pending discards buffered early chunks cleanly without creating files.
+    let cancel_id = manager
+        .request_download("dir/early-cancel.bin".to_owned())
+        .await?;
+    let mut cancel_start_fut =
+        Box::pin(manager.handle_file_control(FileControlMessage::DownloadStart {
+            transfer_id: cancel_id,
+            filename: "early-cancel.bin".to_owned(),
+            total_bytes: 32,
+            sha256_hex: sha256_hex(&[9u8; 32]),
+        }));
+    assert!(matches!(
+        futures_util::poll!(&mut cancel_start_fut),
+        std::task::Poll::Pending
+    ));
+    manager
+        .handle_file_chunk(FileChunkFrame {
+            transfer_id: cancel_id,
+            seq: 0,
+            flags: FILE_FLAG_LAST_CHUNK,
+            payload: vec![9u8; 32],
+        })
+        .await;
+    manager.cancel(cancel_id).await;
+    cancel_start_fut.await;
+    assert!(!recv_dir.join("early-cancel.bin").exists());
+    assert!(list_part_files(&recv_dir)?.is_empty());
 
     Ok(())
 }

@@ -795,3 +795,59 @@ fn windows_vk_cancel_triggers_ungrab_chord_and_shared_hook_state_serializes_rele
         assert!(saw_release_all, "expected ReleaseAll on deactivation");
     }
 }
+
+#[test]
+fn pre_grab_key_up_passes_through_to_local_os() {
+    let mut controller = KeyboardCaptureController::new(
+        windows_habit_config(KoreanToggleTarget::CtrlSpace),
+        UngrabChord::windows_default(),
+    );
+
+    // Key pressed BEFORE grab activation must pass through both on press and on release.
+    assert_eq!(
+        controller.on_local_key(KeyCode::ControlLeft, true),
+        HookDecision::PassToLocalOs
+    );
+    controller.set_focused(true);
+    controller.set_grabbed(true);
+    assert!(controller.is_active());
+
+    assert_eq!(
+        controller.on_local_key(KeyCode::ControlLeft, false),
+        HookDecision::PassToLocalOs
+    );
+    // Unmatched key-up while grabbed also passes through.
+    assert_eq!(
+        controller.on_local_key(KeyCode::KeyA, false),
+        HookDecision::PassToLocalOs
+    );
+
+    // Matched key-down/up pair while grabbed is consumed and forwarded.
+    assert_eq!(
+        controller.on_local_key(KeyCode::KeyB, true),
+        HookDecision::ConsumeAndForward(vec![InputEvent::Key {
+            code: KeyCode::KeyB,
+            pressed: true,
+        }])
+    );
+    assert_eq!(
+        controller.on_local_key(KeyCode::KeyB, false),
+        HookDecision::ConsumeAndForward(vec![InputEvent::Key {
+            code: KeyCode::KeyB,
+            pressed: false,
+        }])
+    );
+
+    // After focus loss and re-grab, releasing a key pressed in the prior grab passes through.
+    assert!(matches!(
+        controller.on_local_key(KeyCode::ShiftLeft, true),
+        HookDecision::ConsumeAndForward(_)
+    ));
+    assert_eq!(controller.on_focus_lost(), vec![InputEvent::ReleaseAll]);
+    controller.set_focused(true);
+    controller.set_grabbed(true);
+    assert_eq!(
+        controller.on_local_key(KeyCode::ShiftLeft, false),
+        HookDecision::PassToLocalOs
+    );
+}

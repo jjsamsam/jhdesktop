@@ -388,6 +388,7 @@ extern "C" fn event_tap_callback(
         }
 
         if event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT {
+            context.state.set_active(false);
             return event;
         }
 
