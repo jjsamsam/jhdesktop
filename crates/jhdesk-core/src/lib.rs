@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod clipboard;
+pub mod file_transfer;
 pub mod input_guard;
 pub mod keymap;
 pub mod protocol;
