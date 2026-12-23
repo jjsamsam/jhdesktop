@@ -1,11 +1,14 @@
 pub mod capture;
+pub mod clipboard_sync;
 pub mod config;
 pub mod encoder;
+pub mod input;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod network;
 pub mod quality;
 pub mod server;
+pub mod tray;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HostError {
@@ -21,6 +24,16 @@ pub enum HostError {
     Capture(String),
     #[error("encoder error: {0}")]
     Encoder(String),
+    #[error("input error: {0}")]
+    Input(String),
+    #[error("clipboard error: {0}")]
+    Clipboard(String),
+    #[error("power error: {0}")]
+    Power(String),
+    #[error("login item error: {0}")]
+    LoginItem(String),
+    #[error("tray error: {0}")]
+    Tray(String),
     #[error("authentication failed")]
     AuthFailed,
     #[error("bad request: {0}")]
