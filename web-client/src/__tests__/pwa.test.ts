@@ -433,7 +433,10 @@ describe("FileTransferClient and ClipboardController", () => {
     const downloads: Array<{ filename: string; bytes: Uint8Array }> = [];
 
     const transport: FileTransferTransport = {
-      sendControl: (msg) => sentControl.push(msg),
+      sendControl: (msg) => {
+        sentControl.push(msg);
+        return true;
+      },
       sendBinary: (frame) => {
         sentBinary.push(frame);
       },
@@ -519,7 +522,10 @@ describe("FileTransferClient and ClipboardController", () => {
   test("ClipboardController enforces 10 MiB limit and prevents echo of remote updates", async () => {
     const sent: ControlMessage[] = [];
     const clip = new ClipboardController({
-      sendControl: (msg) => sent.push(msg),
+      sendControl: (msg) => {
+        sent.push(msg);
+        return true;
+      },
     });
 
     const remoteText = "원격 클립보드 텍스트";
@@ -545,5 +551,118 @@ describe("FileTransferClient and ClipboardController", () => {
     const bigResult = await clip.sendTextToRemote(tooBig);
     expect(bigResult.ok).toBe(false);
     expect(sent).toHaveLength(1);
+  });
+
+  test("sendControl returning false fails uploads, downloads, and clipboard immediately", async () => {
+    const transport: FileTransferTransport = {
+      sendControl: () => false,
+      sendBinary: () => {
+        throw new Error("should not send binary when UploadStart failed");
+      },
+      waitForBufferLow: async () => {},
+      onDownloadReady: () => {},
+    };
+    const files = new FileTransferClient(transport);
+    await expect(files.uploadFile("demo.txt", new Uint8Array([1, 2, 3]))).rejects.toThrow(
+      "연결이 아직 열리지 않았습니다.",
+    );
+    expect(files.getTransfers()[0]?.state).toBe("error");
+
+    const dlId = files.requestDownload("remote/demo.txt");
+    expect(files.getTransfers().find((t) => t.transferId === dlId)?.state).toBe("error");
+
+    const clip = new ClipboardController({ sendControl: () => false });
+    const clipRes = await clip.sendTextToRemote("hello");
+    expect(clipRes).toEqual({
+      ok: false,
+      message: "연결이 아직 열리지 않았습니다.",
+    });
+  });
+
+  test("download cancellation before DownloadStart and during sha256 verification prevents resurrection", async () => {
+    const sentControl: ControlMessage[] = [];
+    const downloads: Array<{ filename: string; bytes: Uint8Array }> = [];
+    const transport: FileTransferTransport = {
+      sendControl: (msg) => {
+        sentControl.push(msg);
+        return true;
+      },
+      sendBinary: () => {},
+      waitForBufferLow: async () => {},
+      onDownloadReady: (filename, bytes) => downloads.push({ filename, bytes }),
+    };
+
+    const client = new FileTransferClient(transport);
+    const payload = new Uint8Array([10, 20, 30, 40]);
+    const digest = await sha256Hex(payload);
+
+    // Race A: cancel before DownloadStart arrives
+    const dl1 = client.requestDownload("a.bin");
+    client.cancelTransfer(dl1);
+    sentControl.length = 0;
+
+    client.handleControl({
+      action: "DownloadStart",
+      transfer_id: dl1,
+      filename: "a.bin",
+      total_bytes: payload.byteLength,
+      sha256_hex: digest,
+    });
+    expect(client.getTransfers().find((t) => t.transferId === dl1)?.state).toBe("cancelled");
+    expect(sentControl).toEqual([
+      { type: "FileControl", action: "TransferCancel", transfer_id: dl1 },
+    ]);
+
+    await client.handleBinaryFrame(
+      encodeFileChunkFrame({
+        transferId: dl1,
+        seq: 0,
+        flags: FILE_FLAG_LAST_CHUNK,
+        payload,
+      }),
+    );
+    expect(downloads).toHaveLength(0);
+    expect(client.getTransfers().find((t) => t.transferId === dl1)?.state).toBe("cancelled");
+
+    // Race B: cancel while awaiting WebCrypto SHA-256 verification
+    const dl2 = client.requestDownload("b.bin");
+    client.handleControl({
+      action: "DownloadStart",
+      transfer_id: dl2,
+      filename: "b.bin",
+      total_bytes: payload.byteLength,
+      sha256_hex: digest,
+    });
+
+    const origDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+    let resolveDigest!: (buf: ArrayBuffer) => void;
+    const digestSpy = vi
+      .spyOn(globalThis.crypto.subtle, "digest")
+      .mockImplementation(async (alg, data) => {
+        const real = await origDigest(alg, data);
+        return await new Promise<ArrayBuffer>((resolve) => {
+          resolveDigest = () => resolve(real);
+        });
+      });
+
+    try {
+      const framePromise = client.handleBinaryFrame(
+        encodeFileChunkFrame({
+          transferId: dl2,
+          seq: 0,
+          flags: FILE_FLAG_LAST_CHUNK,
+          payload,
+        }),
+      );
+      await vi.waitFor(() => expect(resolveDigest).toBeTypeOf("function"));
+      client.cancelTransfer(dl2);
+      resolveDigest(new ArrayBuffer(0));
+      await framePromise;
+
+      expect(downloads).toHaveLength(0);
+      expect(client.getTransfers().find((t) => t.transferId === dl2)?.state).toBe("cancelled");
+    } finally {
+      digestSpy.mockRestore();
+    }
   });
 });

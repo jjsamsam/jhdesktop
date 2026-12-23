@@ -66,6 +66,7 @@ export function buildSignalWsUrl(
 
 export interface RtcClientCallbacks {
   onStateChange: (state: ConnectionState, detail?: string) => void;
+  onControlOpen?: () => void;
   onVideoStream: (stream: MediaStream) => void;
   onControlMessage: (msg: ControlMessage) => void;
   onFileBinary: (data: ArrayBuffer) => void;
@@ -160,14 +161,15 @@ export class JhdeskRtcClient {
     }
   }
 
-  sendControl(msg: ControlMessage): void {
+  sendControl(msg: ControlMessage): boolean {
     if (!this.controlDc || this.controlDc.readyState !== "open") {
-      return;
+      return false;
     }
     try {
       this.controlDc.send(encodeControl(msg));
+      return true;
     } catch {
-      // Ignore transient DataChannel send errors during teardown.
+      return false;
     }
   }
 
@@ -273,6 +275,7 @@ export class JhdeskRtcClient {
         client_name: this.clientName,
         preferred_codec: this.preferredCodec,
       });
+      this.callbacks.onControlOpen?.();
     });
 
     controlDc.addEventListener("message", (event) => {
@@ -555,12 +558,12 @@ export class JhdeskRtcClient {
 function preferCodecInTransceiver(transceiver: RTCRtpTransceiver, preferred: PreferredCodec): void {
   if (
     typeof transceiver.setCodecPreferences !== "function" ||
-    typeof RTCRtpSender === "undefined" ||
-    typeof RTCRtpSender.getCapabilities !== "function"
+    typeof RTCRtpReceiver === "undefined" ||
+    typeof RTCRtpReceiver.getCapabilities !== "function"
   ) {
     return;
   }
-  const caps = RTCRtpSender.getCapabilities("video");
+  const caps = RTCRtpReceiver.getCapabilities("video");
   if (!caps || caps.codecs.length === 0) {
     return;
   }

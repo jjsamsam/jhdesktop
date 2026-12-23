@@ -702,6 +702,26 @@ async fn static_asset_content_types_health_and_spa_fallback(
     let manifest_json = read_json(manifest.into_body()).await?;
     assert_eq!(manifest_json["display"].as_str(), Some("standalone"));
     assert_eq!(manifest_json["start_url"].as_str(), Some("/"));
+    assert!(root_html.contains("/apple-touch-icon.png"));
+
+    for png_path in ["/apple-touch-icon.png", "/icon-192.png", "/icon-512.png"] {
+        let png_resp = build_router(Arc::clone(&state))
+            .oneshot(Request::builder().uri(png_path).body(Body::empty())?)
+            .await?;
+        assert_eq!(png_resp.status(), StatusCode::OK);
+        assert_eq!(
+            png_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let png_bytes = to_bytes(png_resp.into_body(), 1024 * 1024).await?;
+        assert!(
+            png_bytes.starts_with(&[0x89, b'P', b'N', b'G']),
+            "invalid PNG magic for {png_path}"
+        );
+    }
 
     let sw = build_router(Arc::clone(&state))
         .oneshot(Request::builder().uri("/sw.js").body(Body::empty())?)

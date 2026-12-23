@@ -15,12 +15,12 @@ export interface ClipboardActionResult {
 }
 
 export interface ClipboardControllerOptions {
-  sendControl: (msg: ControlMessage) => void;
+  sendControl: (msg: ControlMessage) => boolean;
   onRemoteUpdate?: (text: string) => void;
 }
 
 export class ClipboardController {
-  private readonly sendControl: (msg: ControlMessage) => void;
+  private readonly sendControl: (msg: ControlMessage) => boolean;
   private readonly onRemoteUpdate?: (text: string) => void;
   private lastRemoteText = "";
   private lastRemoteHash: string | null = null;
@@ -59,11 +59,17 @@ export class ClipboardController {
       };
     }
 
-    this.sendControl({
+    const sent = this.sendControl({
       type: "Clipboard",
       text,
       sha256_hex: hash,
     });
+    if (!sent) {
+      return {
+        ok: false,
+        message: "연결이 아직 열리지 않았습니다.",
+      };
+    }
     return {
       ok: true,
       message: "원격 클립보드로 전송했습니다.",

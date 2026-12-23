@@ -255,7 +255,7 @@ function stopSessionControllers(): void {
 
 function startSession(creds: StoredCredentials): void {
   const sendInput = (ev: Parameters<JhdeskRtcClient["sendInput"]>[0]) => rtcClient?.sendInput(ev);
-  const sendControl = (msg: ControlMessage) => rtcClient?.sendControl(msg);
+  const sendControl = (msg: ControlMessage): boolean => rtcClient?.sendControl(msg) ?? false;
 
   shortcutBar = new ShortcutBarController(sendInput);
   shortcutBar.subscribe(syncShortcutBarUi);
@@ -321,10 +321,10 @@ function startSession(creds: StoredCredentials): void {
         if (state === "reconnecting") {
           shortcutBar?.handleDisconnect();
         }
-        if (state === "connected") {
-          fileClient?.requestDir(null);
-        }
         syncStatusBarUi();
+      },
+      onControlOpen: () => {
+        fileClient?.requestDir(null);
       },
       onVideoStream: (stream) => {
         const video = document.getElementById("remote-video") as HTMLVideoElement | null;

@@ -22,7 +22,7 @@ export interface TransferProgress {
 }
 
 export interface FileTransferTransport {
-  sendControl(msg: ControlMessage): void;
+  sendControl(msg: ControlMessage): boolean;
   sendBinary(frame: Uint8Array): Promise<void> | void;
   waitForBufferLow(): Promise<void>;
   onDownloadReady(filename: string, bytes: Uint8Array): void;
@@ -57,6 +57,8 @@ export class FileTransferClient {
 
   private readonly uploads = new Map<number, ActiveUpload>();
   private readonly downloads = new Map<number, ActiveDownload>();
+  private readonly pendingDownloads = new Set<number>();
+  private readonly cancelledDownloads = new Set<number>();
   private readonly progressById = new Map<number, TransferProgress>();
   private readonly listeners = new Set<() => void>();
 
@@ -126,7 +128,7 @@ export class FileTransferClient {
       state: "active",
     });
 
-    this.transport.sendControl({
+    const started = this.transport.sendControl({
       type: "FileControl",
       action: "UploadStart",
       transfer_id: transferId,
@@ -134,6 +136,20 @@ export class FileTransferClient {
       total_bytes: bytes.byteLength,
       sha256_hex: digest,
     });
+    if (!started) {
+      this.uploads.delete(transferId);
+      const reason = "연결이 아직 열리지 않았습니다.";
+      this.setProgress({
+        transferId,
+        direction: "upload",
+        filename,
+        bytesTransferred: 0,
+        totalBytes: bytes.byteLength,
+        state: "error",
+        error: reason,
+      });
+      throw new Error(reason);
+    }
 
     try {
       if (bytes.byteLength === 0) {
@@ -192,6 +208,25 @@ export class FileTransferClient {
   requestDownload(path: string, fallbackName?: string): number {
     const transferId = this.allocateTransferId();
     const displayName = fallbackName ?? (stripPathPrefix(path) || "download");
+    const sent = this.transport.sendControl({
+      type: "FileControl",
+      action: "DownloadRequest",
+      transfer_id: transferId,
+      path,
+    });
+    if (!sent) {
+      this.setProgress({
+        transferId,
+        direction: "download",
+        filename: displayName,
+        bytesTransferred: 0,
+        totalBytes: 0,
+        state: "error",
+        error: "연결이 아직 열리지 않았습니다.",
+      });
+      return transferId;
+    }
+    this.pendingDownloads.add(transferId);
     this.setProgress({
       transferId,
       direction: "download",
@@ -199,12 +234,6 @@ export class FileTransferClient {
       bytesTransferred: 0,
       totalBytes: 0,
       state: "active",
-    });
-    this.transport.sendControl({
-      type: "FileControl",
-      action: "DownloadRequest",
-      transfer_id: transferId,
-      path,
     });
     return transferId;
   }
@@ -222,6 +251,10 @@ export class FileTransferClient {
       this.wakeUploadWaiters(upload);
       this.uploads.delete(transferId);
       upload.rejectDone(new Error("전송이 취소되었습니다."));
+    }
+
+    if (this.pendingDownloads.delete(transferId)) {
+      this.cancelledDownloads.add(transferId);
     }
 
     const download = this.downloads.get(transferId);
@@ -252,6 +285,18 @@ export class FileTransferClient {
         return;
       }
       case "DownloadStart": {
+        this.pendingDownloads.delete(msg.transfer_id);
+        if (
+          this.cancelledDownloads.delete(msg.transfer_id) ||
+          this.progressById.get(msg.transfer_id)?.state === "cancelled"
+        ) {
+          this.transport.sendControl({
+            type: "FileControl",
+            action: "TransferCancel",
+            transfer_id: msg.transfer_id,
+          });
+          return;
+        }
         this.downloads.set(msg.transfer_id, {
           transferId: msg.transfer_id,
           filename: msg.filename,
@@ -297,7 +342,13 @@ export class FileTransferClient {
           this.uploads.delete(msg.transfer_id);
           upload.rejectDone(new Error(msg.reason));
         }
-        this.downloads.delete(msg.transfer_id);
+        this.pendingDownloads.delete(msg.transfer_id);
+        this.cancelledDownloads.delete(msg.transfer_id);
+        const download = this.downloads.get(msg.transfer_id);
+        if (download) {
+          download.cancelled = true;
+          this.downloads.delete(msg.transfer_id);
+        }
         const existing = this.progressById.get(msg.transfer_id);
         if (existing) {
           this.setProgress({ ...existing, state: "error", error: msg.reason });
@@ -358,6 +409,9 @@ export class FileTransferClient {
 
     const merged = concatChunks(dl.chunks, dl.totalBytes);
     const actualHash = await sha256Hex(merged);
+    if (dl.cancelled || this.progressById.get(transferId)?.state === "cancelled") {
+      return;
+    }
     if (actualHash !== dl.expectedSha256) {
       this.markDownloadError(transferId, "SHA-256 무결성 검증 실패");
       return;
@@ -381,7 +435,12 @@ export class FileTransferClient {
       upload.rejectDone(new Error("연결이 종료되었습니다."));
     }
     this.uploads.clear();
+    for (const download of this.downloads.values()) {
+      download.cancelled = true;
+    }
     this.downloads.clear();
+    this.pendingDownloads.clear();
+    this.cancelledDownloads.clear();
     for (const [id, progress] of this.progressById.entries()) {
       if (progress.state === "active") {
         this.progressById.set(id, { ...progress, state: "cancelled" });
