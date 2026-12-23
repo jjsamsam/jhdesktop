@@ -2,10 +2,12 @@ pub mod clipboard;
 pub mod files;
 pub mod input;
 pub mod platform;
+pub mod renderer;
 pub mod rtc;
 pub mod signaling;
 pub mod store;
 pub mod tls;
+pub mod ui;
 pub mod video;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
