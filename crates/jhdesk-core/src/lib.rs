@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod protocol;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
