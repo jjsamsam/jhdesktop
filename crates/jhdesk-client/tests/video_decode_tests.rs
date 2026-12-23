@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use jhdesk_client::video::{
-    annex_b_to_length_prefixed, create_platform_decoder, split_annex_b_nals, DecodedFrame,
-    OpenH264Decoder, PixelFormat, VideoCodec, VideoDecoder,
+    annex_b_to_length_prefixed, create_platform_decoder, split_annex_b_nals, unpack_nv12_frame,
+    DecodedFrame, OpenH264Decoder, PixelFormat, VideoCodec, VideoDecoder,
 };
 use jhdesk_client::ClientError;
 
@@ -77,6 +77,74 @@ fn split_annex_b_nals_parses_3byte_and_4byte_start_codes() -> TestResult {
     ]
     .concat();
     assert_eq!(avcc, expected_avcc);
+    Ok(())
+}
+
+#[test]
+fn unpack_nv12_frame_handles_stride_odd_width_negative_stride_and_short_buffer() -> TestResult {
+    // 1. Even dimensions with padded stride (width=4, height=2, stride=6 -> UV rows=1).
+    let raw_even = [
+        // Y row 0 (4 bytes + 2 padding)
+        10, 11, 12, 13, 0xaa, 0xaa,
+        // Y row 1 (4 bytes + 2 padding)
+        20, 21, 22, 23, 0xbb, 0xbb,
+        // UV row 0 (4 bytes + 2 padding)
+        30, 31, 32, 33, 0xcc, 0xcc,
+    ];
+    let frame_even = unpack_nv12_frame(&raw_even, 4, 2, 6, 42_000)?;
+    assert_eq!(frame_even.format, PixelFormat::Nv12);
+    assert_eq!((frame_even.width, frame_even.height), (4, 2));
+    assert_eq!((frame_even.y_stride, frame_even.uv_stride), (4, 4));
+    assert_eq!(frame_even.pts_us, 42_000);
+    assert_eq!(
+        frame_even.data,
+        vec![10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33]
+    );
+    assert_frame_has_nonzero_pixels(&frame_even)?;
+
+    // 2. Odd dimensions (width=5, height=3, stride=8 -> uv_row_bytes=6, chroma_h=2).
+    let mut raw_odd = Vec::new();
+    for row in 0u8..3 {
+        let base = row * 10;
+        raw_odd.extend_from_slice(&[base + 1, base + 2, base + 3, base + 4, base + 5, 0xee, 0xee, 0xee]);
+    }
+    for row in 0u8..2 {
+        let base = 100 + row * 10;
+        raw_odd.extend_from_slice(&[base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, 0xff, 0xff]);
+    }
+    let frame_odd = unpack_nv12_frame(&raw_odd, 5, 3, 8, 99_000)?;
+    assert_eq!((frame_odd.width, frame_odd.height), (5, 3));
+    assert_eq!(frame_odd.y_stride, 5);
+    assert_eq!(frame_odd.uv_stride, 6);
+    assert_eq!(
+        frame_odd.data,
+        vec![
+            1, 2, 3, 4, 5,
+            11, 12, 13, 14, 15,
+            21, 22, 23, 24, 25,
+            101, 102, 103, 104, 105, 106,
+            111, 112, 113, 114, 115, 116,
+        ]
+    );
+    assert_frame_has_nonzero_pixels(&frame_odd)?;
+
+    // 3. Reject negative (bottom-up) stride, zero dimensions, insufficient stride, and short buffer.
+    assert!(matches!(
+        unpack_nv12_frame(&raw_even, 4, 2, -6, 0),
+        Err(ClientError::Decoder(_))
+    ));
+    assert!(matches!(
+        unpack_nv12_frame(&raw_even, 0, 2, 4, 0),
+        Err(ClientError::Decoder(_))
+    ));
+    assert!(matches!(
+        unpack_nv12_frame(&raw_odd, 5, 3, 5, 0),
+        Err(ClientError::Decoder(_))
+    ));
+    assert!(matches!(
+        unpack_nv12_frame(&raw_even[..raw_even.len() - 1], 4, 2, 6, 0),
+        Err(ClientError::Decoder(_))
+    ));
     Ok(())
 }
 

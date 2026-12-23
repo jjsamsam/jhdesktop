@@ -2,6 +2,8 @@
 
 use std::mem::ManuallyDrop;
 use std::ptr;
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 
 use windows::core::GUID;
 use windows::Win32::Foundation::{E_NOTIMPL, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -21,7 +23,7 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 
-use crate::video::{DecodedFrame, OpenH264Decoder, PixelFormat, VideoCodec, VideoDecoder};
+use crate::video::{unpack_nv12_frame, DecodedFrame, OpenH264Decoder, VideoCodec, VideoDecoder};
 use crate::ClientError;
 
 // CLSID_CMSH264DecoderMFT (62CE7E72-4C71-4D20-B15D-452831A87D9D).
@@ -34,7 +36,7 @@ struct ComGuard {
 impl ComGuard {
     fn new() -> Result<Self, ClientError> {
         // SAFETY: Pre-Approval Registry (`windows_decoder.rs`): `CoInitializeEx` initializes COM
-        // on the current thread; if already initialized in another apartment mode
+        // on the dedicated worker thread; if already initialized in another apartment mode
         // (`RPC_E_CHANGED_MODE`), we skip `CoUninitialize` on drop.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == S_OK || hr == S_FALSE {
@@ -57,7 +59,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.should_uninit {
-            // SAFETY: Paired with a successful `CoInitializeEx` that returned S_OK or S_FALSE.
+            // SAFETY: Paired with a successful `CoInitializeEx` on this exact worker thread.
             unsafe {
                 CoUninitialize();
             }
@@ -70,7 +72,7 @@ struct MfGuard;
 impl MfGuard {
     fn new() -> Result<Self, ClientError> {
         // SAFETY: Pre-Approval Registry (`windows_decoder.rs`): pairs `MFStartup` with `MFShutdown`
-        // via RAII `Drop`.
+        // via RAII `Drop` on the dedicated worker thread.
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(map_win_err("MFStartup"))?;
         Ok(Self)
     }
@@ -79,9 +81,22 @@ impl MfGuard {
 impl Drop for MfGuard {
     fn drop(&mut self) {
         // SAFETY: Pre-Approval Registry (`windows_decoder.rs`): `MfGuard` is constructed only
-        // after `MFStartup` succeeded.
+        // after `MFStartup` succeeded and drops only after all MFTs and `IMFActivate` guards drop.
         unsafe {
             let _ = MFShutdown();
+        }
+    }
+}
+
+struct ActivateGuard(IMFActivate);
+
+impl Drop for ActivateGuard {
+    fn drop(&mut self) {
+        // SAFETY: Pre-Approval Registry (`windows_decoder.rs`): `ActivateGuard` drops only after
+        // `MfSession::transform` has been released, shutting down the activation object cleanly
+        // before `MFShutdown()` and `CoUninitialize()`.
+        unsafe {
+            let _ = self.0.ShutdownObject();
         }
     }
 }
@@ -173,7 +188,7 @@ fn create_h264_transform() -> Result<IMFTransform, ClientError> {
         .map_err(map_win_err("CoCreateInstance(CLSID_CMSH264DecoderMFT)"))
 }
 
-fn create_hevc_transform() -> Result<IMFTransform, ClientError> {
+fn create_hevc_transform() -> Result<(IMFTransform, Option<ActivateGuard>), ClientError> {
     let input_type = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_HEVC,
@@ -229,20 +244,22 @@ fn create_hevc_transform() -> Result<IMFTransform, ClientError> {
         ));
     };
     // SAFETY: `activate` is a valid `IMFActivate` smart pointer; returns managed `IMFTransform`.
+    // Retain `ActivateGuard` so `ShutdownObject()` runs only on session teardown (NOT here, which
+    // would shut down the newly activated `IMFTransform`).
     let transform: IMFTransform =
         unsafe { activate.ActivateObject() }.map_err(map_win_err("IMFActivate::ActivateObject"))?;
-    // SAFETY: Release activation metadata cleanly after activating the transform.
-    unsafe {
-        let _ = activate.ShutdownObject();
-    }
-    Ok(transform)
+    Ok((transform, Some(ActivateGuard(activate))))
 }
 
-fn configure_output_nv12(transform: &IMFTransform, output_stream_id: u32) -> Result<(), ClientError> {
+fn configure_output_nv12(
+    transform: &IMFTransform,
+    output_stream_id: u32,
+) -> Result<(), ClientError> {
     let mut index: u32 = 0;
     loop {
         // SAFETY: `transform` is a valid COM smart pointer.
-        let media_type = match unsafe { transform.GetOutputAvailableType(output_stream_id, index) } {
+        let media_type = match unsafe { transform.GetOutputAvailableType(output_stream_id, index) }
+        {
             Ok(mt) => mt,
             Err(err) if err.code() == MF_E_NO_MORE_TYPES => {
                 return Err(ClientError::Decoder(
@@ -264,10 +281,14 @@ fn configure_output_nv12(transform: &IMFTransform, output_stream_id: u32) -> Res
     }
 }
 
+/// Lives strictly on the dedicated MTA worker thread.
+///
+/// Field declaration order guarantees Rust drops `transform` FIRST and `_activate`
+/// (`IMFActivate::ShutdownObject()`) SECOND, while the worker thread's `MfGuard` (`MFShutdown()`)
+/// and `ComGuard` (`CoUninitialize()`) remain alive until after `session` drops.
 struct MfSession {
-    _com: ComGuard,
-    _mf: MfGuard,
     transform: IMFTransform,
+    _activate: Option<ActivateGuard>,
     codec: VideoCodec,
     input_stream_id: u32,
     output_stream_id: u32,
@@ -275,22 +296,31 @@ struct MfSession {
 
 impl MfSession {
     fn new(codec: VideoCodec) -> Result<Self, ClientError> {
-        let com = ComGuard::new()?;
-        let mf = MfGuard::new()?;
-        let transform = match codec {
-            VideoCodec::H264 => create_h264_transform()?,
+        let (transform, activate) = match codec {
+            VideoCodec::H264 => (create_h264_transform()?, None),
             VideoCodec::Hevc => create_hevc_transform()?,
+        };
+        // Immediately assemble `MfSession` so any early `?` error drops `transform` before
+        // `_activate` invokes `ShutdownObject()`.
+        let mut session = Self {
+            transform,
+            _activate: activate,
+            codec,
+            input_stream_id: 0,
+            output_stream_id: 0,
         };
 
         let mut in_ids = [0u32];
         let mut out_ids = [0u32];
-        // SAFETY: `transform` is valid; fixed-ID MFTs return `E_NOTIMPL` meaning stream IDs are 0.
+        // SAFETY: `session.transform` is valid; fixed-ID MFTs return `E_NOTIMPL` meaning stream IDs are 0.
         let (input_stream_id, output_stream_id) =
-            match unsafe { transform.GetStreamIDs(&mut in_ids, &mut out_ids) } {
+            match unsafe { session.transform.GetStreamIDs(&mut in_ids, &mut out_ids) } {
                 Ok(()) => (in_ids[0], out_ids[0]),
                 Err(err) if err.code() == E_NOTIMPL => (0, 0),
                 Err(err) => return Err(map_win_err("GetStreamIDs")(err)),
             };
+        session.input_stream_id = input_stream_id;
+        session.output_stream_id = output_stream_id;
 
         // SAFETY: `MFCreateMediaType` returns a managed `IMFMediaType` COM smart pointer.
         let input_type: IMFMediaType =
@@ -299,7 +329,7 @@ impl MfSession {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
         };
-        // SAFETY: `input_type` and `transform` are valid COM smart pointers.
+        // SAFETY: `input_type` and `session.transform` are valid COM smart pointers.
         unsafe {
             input_type
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -307,31 +337,27 @@ impl MfSession {
             input_type
                 .SetGUID(&MF_MT_SUBTYPE, &subtype)
                 .map_err(map_win_err("SetGUID(subtype)"))?;
-            transform
-                .SetInputType(input_stream_id, &input_type, 0)
+            session
+                .transform
+                .SetInputType(session.input_stream_id, &input_type, 0)
                 .map_err(map_win_err("SetInputType"))?;
         }
 
-        configure_output_nv12(&transform, output_stream_id)?;
+        configure_output_nv12(&session.transform, session.output_stream_id)?;
 
-        // SAFETY: `transform` is configured with input and output types.
+        // SAFETY: `session.transform` is configured with input and output types.
         unsafe {
-            transform
+            session
+                .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
                 .map_err(map_win_err("ProcessMessage(BEGIN_STREAMING)"))?;
-            transform
+            session
+                .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .map_err(map_win_err("ProcessMessage(START_OF_STREAM)"))?;
         }
 
-        Ok(Self {
-            _com: com,
-            _mf: mf,
-            transform,
-            codec,
-            input_stream_id,
-            output_stream_id,
-        })
+        Ok(session)
     }
 
     fn flush(&self) {
@@ -341,7 +367,7 @@ impl MfSession {
         }
     }
 
-    fn read_output_geometry(&self) -> Result<(u32, u32, u32), ClientError> {
+    fn read_output_geometry(&self) -> Result<(u32, u32, i32), ClientError> {
         // SAFETY: `self.transform` is valid.
         let mt = unsafe { self.transform.GetOutputCurrentType(self.output_stream_id) }
             .map_err(map_win_err("GetOutputCurrentType"))?;
@@ -352,17 +378,19 @@ impl MfSession {
             .map_err(|_| ClientError::Decoder("MF output width overflow".to_owned()))?;
         let height = u32::try_from(packed_size & u64::from(u32::MAX))
             .map_err(|_| ClientError::Decoder("MF output height overflow".to_owned()))?;
-        // SAFETY: `MF_MT_DEFAULT_STRIDE` is optional; default to width if absent.
-        let stride = match unsafe { mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) } {
-            Ok(raw) => (raw as i32).unsigned_abs().max(width),
-            Err(_) => width,
-        };
         if width == 0 || height == 0 {
             return Err(ClientError::Decoder(
                 "MF output media type has zero dimensions".to_owned(),
             ));
         }
-        Ok((width, height, stride))
+        // SAFETY: `MF_MT_DEFAULT_STRIDE` is optional and encodes a signed 32-bit stride.
+        // Preserve the sign so `unpack_nv12_frame` rejects negative (bottom-up) strides explicitly.
+        let stride_signed = match unsafe { mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) } {
+            Ok(raw) => raw as i32,
+            Err(_) => i32::try_from(width)
+                .map_err(|_| ClientError::Decoder("MF default stride exceeds i32".to_owned()))?,
+        };
+        Ok((width, height, stride_signed))
     }
 
     fn decode(&self, pts_us: i64, annex_b: &[u8]) -> Result<Vec<DecodedFrame>, ClientError> {
@@ -372,8 +400,8 @@ impl MfSession {
         // SAFETY: `MFCreateSample` and `MFCreateMemoryBuffer` return managed COM smart pointers.
         let sample: IMFSample =
             unsafe { MFCreateSample() }.map_err(map_win_err("MFCreateSample"))?;
-        let buffer: IMFMediaBuffer =
-            unsafe { MFCreateMemoryBuffer(byte_len) }.map_err(map_win_err("MFCreateMemoryBuffer"))?;
+        let buffer: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(byte_len) }
+            .map_err(map_win_err("MFCreateMemoryBuffer"))?;
         {
             let mut lock = MediaBufferLockGuard::lock(&buffer)?;
             lock.write_all(annex_b)?;
@@ -433,7 +461,7 @@ impl MfSession {
 
             match hr {
                 Ok(()) => {
-                    let (width, height, stride) = match self.read_output_geometry() {
+                    let (width, height, stride_signed) = match self.read_output_geometry() {
                         Ok(geom) => geom,
                         Err(err) => {
                             release_output_buffer(&mut buffers[0]);
@@ -452,42 +480,14 @@ impl MfSession {
                         let contig = unsafe { out_sample.ConvertToContiguousBuffer() }
                             .map_err(map_win_err("ConvertToContiguousBuffer"))?;
                         let lock = MediaBufferLockGuard::lock(&contig)?;
-                        let raw = lock.as_slice();
-                        let width_usize = usize::try_from(width).unwrap_or(0);
-                        let height_usize = usize::try_from(height).unwrap_or(0);
-                        let stride_usize = usize::try_from(stride).unwrap_or(0);
-                        let chroma_h = height_usize.div_ceil(2);
-                        let y_src_end = stride_usize.saturating_mul(height_usize);
-                        let uv_src_end = y_src_end.saturating_add(stride_usize.saturating_mul(chroma_h));
-                        if raw.len() < uv_src_end {
-                            return Err(ClientError::Decoder(
-                                "MF NV12 output buffer shorter than expected".to_owned(),
-                            ));
-                        }
-                        let mut data = Vec::with_capacity(
-                            width_usize.saturating_mul(height_usize.saturating_add(chroma_h)),
-                        );
-                        for row in 0..height_usize {
-                            let start = row * stride_usize;
-                            if let Some(src) = raw.get(start..start + width_usize) {
-                                data.extend_from_slice(src);
-                            }
-                        }
-                        for row in 0..chroma_h {
-                            let start = y_src_end + row * stride_usize;
-                            if let Some(src) = raw.get(start..start + width_usize) {
-                                data.extend_from_slice(src);
-                            }
-                        }
-                        frames.push(DecodedFrame {
+                        let frame = unpack_nv12_frame(
+                            lock.as_slice(),
                             width,
                             height,
-                            pts_us: sample_pts_us,
-                            format: PixelFormat::Nv12,
-                            data,
-                            y_stride: width,
-                            uv_stride: width,
-                        });
+                            stride_signed,
+                            sample_pts_us,
+                        )?;
+                        frames.push(frame);
                     }
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
@@ -509,24 +509,166 @@ impl MfSession {
     }
 }
 
+enum WorkerDecodeResult {
+    Frames(Vec<DecodedFrame>),
+    FallbackToOpenH264(String),
+    Error(ClientError),
+}
+
+enum WorkerCommand {
+    Decode {
+        codec: VideoCodec,
+        pts_us: i64,
+        annex_b: Vec<u8>,
+        reply: mpsc::SyncSender<WorkerDecodeResult>,
+    },
+    Reset {
+        reply: mpsc::SyncSender<()>,
+    },
+    Shutdown,
+}
+
+fn run_mf_worker(
+    rx: mpsc::Receiver<WorkerCommand>,
+    init_tx: mpsc::SyncSender<Result<(), ClientError>>,
+) {
+    let com = match ComGuard::new() {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+    let mf = match MfGuard::new() {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+    if init_tx.send(Ok(())).is_err() {
+        drop(mf);
+        drop(com);
+        return;
+    }
+
+    let mut session: Option<MfSession> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            WorkerCommand::Decode {
+                codec,
+                pts_us,
+                annex_b,
+                reply,
+            } => {
+                let need_new = session.as_ref().is_none_or(|s| s.codec != codec);
+                if need_new {
+                    session = None;
+                    match MfSession::new(codec) {
+                        Ok(new_session) => session = Some(new_session),
+                        Err(err) if codec == VideoCodec::H264 => {
+                            let _ = reply.send(WorkerDecodeResult::FallbackToOpenH264(
+                                err.to_string(),
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            let _ = reply.send(WorkerDecodeResult::Error(err));
+                            continue;
+                        }
+                    }
+                }
+                let result = match session.as_ref() {
+                    Some(active) => match active.decode(pts_us, &annex_b) {
+                        Ok(frames) => WorkerDecodeResult::Frames(frames),
+                        Err(err) => WorkerDecodeResult::Error(err),
+                    },
+                    None => WorkerDecodeResult::Error(ClientError::Decoder(
+                        "MediaFoundationDecoder session unavailable".to_owned(),
+                    )),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::Reset { reply } => {
+                if let Some(active) = session.as_ref() {
+                    active.flush();
+                }
+                session = None;
+                let _ = reply.send(());
+            }
+            WorkerCommand::Shutdown => {
+                if let Some(active) = session.as_ref() {
+                    active.flush();
+                }
+                session = None;
+                break;
+            }
+        }
+    }
+
+    // Strict teardown order on the owning MTA thread:
+    // 1. Release `IMFTransform`, then call `IMFActivate::ShutdownObject()` (inside `MfSession`).
+    // 2. Call `MFShutdown()`.
+    // 3. Call `CoUninitialize()`.
+    drop(session);
+    drop(mf);
+    drop(com);
+}
+
 /// Windows hardware/inbox Media Foundation H.264/HEVC decoder with automatic `OpenH264Decoder`
 /// fallback for H.264 when the Media Foundation transform is unavailable.
+///
+/// All COM and Media Foundation state lives exclusively on a dedicated MTA worker thread so this
+/// handle is naturally `Send` with zero `unsafe impl Send`, and `CoInitializeEx`/`CoUninitialize`
+/// and every COM call execute on the same thread.
 pub struct MediaFoundationDecoder {
-    session: Option<MfSession>,
+    worker_tx: Option<mpsc::Sender<WorkerCommand>>,
+    worker_handle: Option<JoinHandle<()>>,
     fallback: OpenH264Decoder,
     using_fallback: bool,
 }
 
 impl MediaFoundationDecoder {
     pub fn new() -> Result<Self, ClientError> {
-        // Verify Media Foundation can initialize; individual codec MFTs are opened lazily.
-        let _com = ComGuard::new()?;
-        let _mf = MfGuard::new()?;
-        Ok(Self {
-            session: None,
-            fallback: OpenH264Decoder::new(),
-            using_fallback: false,
-        })
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (init_tx, init_rx) = mpsc::sync_channel(1);
+
+        let handle = thread::Builder::new()
+            .name("jhdesk-mf-decoder".to_owned())
+            .spawn(move || run_mf_worker(cmd_rx, init_tx))
+            .map_err(|err| {
+                ClientError::Decoder(format!("failed to spawn MF decoder thread: {err}"))
+            })?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                worker_tx: Some(cmd_tx),
+                worker_handle: Some(handle),
+                fallback: OpenH264Decoder::new(),
+                using_fallback: false,
+            }),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(ClientError::Decoder(
+                    "Media Foundation worker thread exited during initialization".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for MediaFoundationDecoder {
+    fn drop(&mut self) {
+        if let Some(tx) = self.worker_tx.take() {
+            let _ = tx.send(WorkerCommand::Shutdown);
+        }
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -541,36 +683,43 @@ impl VideoDecoder for MediaFoundationDecoder {
             return self.fallback.decode_annex_b(codec, pts_us, annex_b);
         }
 
-        let need_new = self.session.as_ref().is_none_or(|s| s.codec != codec);
-        if need_new {
-            self.session = None;
-            match MfSession::new(codec) {
-                Ok(session) => {
-                    self.using_fallback = false;
-                    self.session = Some(session);
-                }
-                Err(err) if codec == VideoCodec::H264 => {
-                    tracing::warn!(error = %err, "H.264 MFT unavailable, falling back to OpenH264Decoder");
-                    self.using_fallback = true;
-                    return self.fallback.decode_annex_b(codec, pts_us, annex_b);
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        let Some(tx) = self.worker_tx.as_ref() else {
+            return Err(ClientError::Decoder(
+                "MediaFoundationDecoder worker channel closed".to_owned(),
+            ));
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerCommand::Decode {
+            codec,
+            pts_us,
+            annex_b: annex_b.to_vec(),
+            reply: reply_tx,
+        })
+        .map_err(|_| {
+            ClientError::Decoder("MediaFoundationDecoder worker thread stopped".to_owned())
+        })?;
 
-        match self.session.as_ref() {
-            Some(session) => session.decode(pts_us, annex_b),
-            None => Err(ClientError::Decoder(
-                "MediaFoundationDecoder session unavailable".to_owned(),
+        match reply_rx.recv() {
+            Ok(WorkerDecodeResult::Frames(frames)) => Ok(frames),
+            Ok(WorkerDecodeResult::FallbackToOpenH264(reason)) => {
+                tracing::warn!(error = %reason, "H.264 MFT unavailable, falling back to OpenH264Decoder");
+                self.using_fallback = true;
+                self.fallback.decode_annex_b(codec, pts_us, annex_b)
+            }
+            Ok(WorkerDecodeResult::Error(err)) => Err(err),
+            Err(_) => Err(ClientError::Decoder(
+                "MediaFoundationDecoder worker thread exited during decode".to_owned(),
             )),
         }
     }
 
     fn reset(&mut self) {
-        if let Some(session) = self.session.as_ref() {
-            session.flush();
+        if let Some(tx) = self.worker_tx.as_ref() {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if tx.send(WorkerCommand::Reset { reply: reply_tx }).is_ok() {
+                let _ = reply_rx.recv();
+            }
         }
-        self.session = None;
         self.fallback.reset();
         self.using_fallback = false;
     }

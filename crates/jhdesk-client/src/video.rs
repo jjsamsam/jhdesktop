@@ -125,6 +125,117 @@ pub fn annex_b_to_length_prefixed(annex_b: &[u8]) -> Result<Vec<u8>, ClientError
     nals_to_length_prefixed(&nals)
 }
 
+/// Unpacks a strided top-down NV12 buffer into a tightly packed `DecodedFrame`.
+///
+/// Uses checked arithmetic for all plane sizes and row offsets, rejects negative (bottom-up)
+/// strides and truncated buffers explicitly, and rounds odd-width UV row stride up to an even
+/// byte boundary (`width.div_ceil(2) * 2`) matching `PixelFormat::Nv12`.
+pub fn unpack_nv12_frame(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride_signed: i32,
+    pts_us: i64,
+) -> Result<DecodedFrame, ClientError> {
+    if width == 0 || height == 0 {
+        return Err(ClientError::Decoder(
+            "NV12 frame has zero dimensions".to_owned(),
+        ));
+    }
+    if stride_signed < 0 {
+        return Err(ClientError::Decoder(format!(
+            "negative (bottom-up) NV12 stride {stride_signed} is not supported"
+        )));
+    }
+    let width_usize = usize::try_from(width)
+        .map_err(|_| ClientError::Decoder("NV12 frame width overflow".to_owned()))?;
+    let height_usize = usize::try_from(height)
+        .map_err(|_| ClientError::Decoder("NV12 frame height overflow".to_owned()))?;
+    let stride_usize = usize::try_from(stride_signed)
+        .map_err(|_| ClientError::Decoder("NV12 frame stride overflow".to_owned()))?;
+
+    let chroma_w = width_usize.div_ceil(2);
+    let chroma_h = height_usize.div_ceil(2);
+    let uv_row_bytes = chroma_w
+        .checked_mul(2)
+        .ok_or_else(|| ClientError::Decoder("NV12 UV row width overflow".to_owned()))?;
+    let uv_stride_u32 = u32::try_from(uv_row_bytes)
+        .map_err(|_| ClientError::Decoder("NV12 UV stride exceeds u32".to_owned()))?;
+
+    if stride_usize < width_usize || stride_usize < uv_row_bytes {
+        return Err(ClientError::Decoder(format!(
+            "NV12 stride {stride_usize} smaller than required row width {uv_row_bytes}"
+        )));
+    }
+
+    let y_src_size = stride_usize
+        .checked_mul(height_usize)
+        .ok_or_else(|| ClientError::Decoder("NV12 Y plane size overflow".to_owned()))?;
+    let uv_src_size = stride_usize
+        .checked_mul(chroma_h)
+        .ok_or_else(|| ClientError::Decoder("NV12 UV plane size overflow".to_owned()))?;
+    let total_src_len = y_src_size
+        .checked_add(uv_src_size)
+        .ok_or_else(|| ClientError::Decoder("NV12 buffer size overflow".to_owned()))?;
+    if raw.len() < total_src_len {
+        return Err(ClientError::Decoder(format!(
+            "NV12 buffer shorter than expected: got {}, need {total_src_len}",
+            raw.len()
+        )));
+    }
+
+    let dst_y_size = width_usize
+        .checked_mul(height_usize)
+        .ok_or_else(|| ClientError::Decoder("NV12 packed Y size overflow".to_owned()))?;
+    let dst_uv_size = uv_row_bytes
+        .checked_mul(chroma_h)
+        .ok_or_else(|| ClientError::Decoder("NV12 packed UV size overflow".to_owned()))?;
+    let dst_total = dst_y_size
+        .checked_add(dst_uv_size)
+        .ok_or_else(|| ClientError::Decoder("NV12 packed frame size overflow".to_owned()))?;
+
+    let mut data = Vec::with_capacity(dst_total);
+
+    for row in 0..height_usize {
+        let start = row
+            .checked_mul(stride_usize)
+            .ok_or_else(|| ClientError::Decoder("NV12 Y row offset overflow".to_owned()))?;
+        let end = start
+            .checked_add(width_usize)
+            .ok_or_else(|| ClientError::Decoder("NV12 Y row end overflow".to_owned()))?;
+        let src = raw
+            .get(start..end)
+            .ok_or_else(|| ClientError::Decoder("NV12 Y row out of bounds".to_owned()))?;
+        data.extend_from_slice(src);
+    }
+
+    for row in 0..chroma_h {
+        let row_off = row
+            .checked_mul(stride_usize)
+            .ok_or_else(|| ClientError::Decoder("NV12 UV row offset overflow".to_owned()))?;
+        let start = y_src_size
+            .checked_add(row_off)
+            .ok_or_else(|| ClientError::Decoder("NV12 UV row start overflow".to_owned()))?;
+        let end = start
+            .checked_add(uv_row_bytes)
+            .ok_or_else(|| ClientError::Decoder("NV12 UV row end overflow".to_owned()))?;
+        let src = raw
+            .get(start..end)
+            .ok_or_else(|| ClientError::Decoder("NV12 UV row out of bounds".to_owned()))?;
+        data.extend_from_slice(src);
+    }
+
+    Ok(DecodedFrame {
+        width,
+        height,
+        pts_us,
+        format: PixelFormat::Nv12,
+        data,
+        y_stride: width,
+        uv_stride: uv_stride_u32,
+    })
+}
+
 /// Safe software H.264 decoder backed by Cisco OpenH264.
 ///
 /// The underlying OpenH264 instance is initialized lazily so construction cannot fail and
