@@ -1,7 +1,9 @@
+pub mod platform;
 pub mod rtc;
 pub mod signaling;
 pub mod store;
 pub mod tls;
+pub mod video;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
