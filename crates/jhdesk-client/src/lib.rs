@@ -1,3 +1,5 @@
+pub mod clipboard;
+pub mod files;
 pub mod input;
 pub mod platform;
 pub mod rtc;

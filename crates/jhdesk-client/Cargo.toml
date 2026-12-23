@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+arboard = "3"
 bytes = "1"
 futures-util = "0.3"
 hex = "0.4"
