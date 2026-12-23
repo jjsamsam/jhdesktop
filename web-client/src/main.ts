@@ -29,7 +29,11 @@ import {
   type PreferredCodec,
   type VideoLiveStats,
 } from "./rtc";
-import { ShortcutBarController, type ModifierKey } from "./shortcut_bar";
+import {
+  registerReleaseLifecycleListeners,
+  ShortcutBarController,
+  type ModifierKey,
+} from "./shortcut_bar";
 import { TouchController, type TouchPoint, type ViewportRect } from "./touch";
 
 const FIT_ORDER: readonly FitMode[] = ["Fit", "Actual", "Fill"];
@@ -1028,13 +1032,8 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-// Global lifecycle guards: release held keys when backgrounded or page hidden.
-document.addEventListener("visibilitychange", () => {
-  shortcutBar?.handleVisibilityChange(document.hidden);
-});
-window.addEventListener("pagehide", () => {
-  shortcutBar?.releaseAll();
-});
+// Global lifecycle guards: release held keys when backgrounded, blurred, or page hidden.
+registerReleaseLifecycleListeners(window, document, () => shortcutBar);
 
 // Physical keyboard relay for desktop browsers and Bluetooth keyboards.
 window.addEventListener("keydown", (event) => {

@@ -9,6 +9,36 @@ export const STICKY_MODIFIERS = [
 
 export type ModifierKey = (typeof STICKY_MODIFIERS)[number];
 
+export interface LifecycleEventTarget {
+  addEventListener(type: string, listener: () => void): void;
+  removeEventListener(type: string, listener: () => void): void;
+}
+
+export interface VisibilityDocumentTarget extends LifecycleEventTarget {
+  readonly hidden: boolean;
+}
+
+export function registerReleaseLifecycleListeners(
+  win: LifecycleEventTarget,
+  doc: VisibilityDocumentTarget,
+  getShortcutBar: () => ShortcutBarController | null,
+): () => void {
+  const onVisibilityChange = () => {
+    getShortcutBar()?.handleVisibilityChange(doc.hidden);
+  };
+  const onRelease = () => {
+    getShortcutBar()?.releaseAll();
+  };
+  doc.addEventListener("visibilitychange", onVisibilityChange);
+  win.addEventListener("pagehide", onRelease);
+  win.addEventListener("blur", onRelease);
+  return () => {
+    doc.removeEventListener("visibilitychange", onVisibilityChange);
+    win.removeEventListener("pagehide", onRelease);
+    win.removeEventListener("blur", onRelease);
+  };
+}
+
 const MODIFIER_SET: ReadonlySet<string> = new Set<string>(STICKY_MODIFIERS);
 
 export class ShortcutBarController {

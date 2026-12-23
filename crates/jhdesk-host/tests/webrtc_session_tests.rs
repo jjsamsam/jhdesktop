@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use jhdesk_core::file_transfer::FILE_FLAG_LAST_CHUNK;
+use jhdesk_core::file_transfer::{DEFAULT_OUTGOING_CHUNK_BYTES, FILE_FLAG_LAST_CHUNK};
 use jhdesk_core::protocol::{
     decode_control, encode_control, ClipboardMessage, ControlMessage, DisplayInfo, FileChunkFrame,
-    FileControlMessage, InputEvent, KeyCode, MAX_FILE_CHUNK_BYTES,
+    FileControlMessage, InputEvent, KeyCode, FILE_FRAME_HEADER_LEN, MAX_FILE_CHUNK_BYTES,
 };
-use jhdesk_host::capture::SyntheticCaptureSource;
+use jhdesk_host::capture::{CaptureSource, SyntheticCaptureSource};
 use jhdesk_host::clipboard_sync::{ClipboardBackend, ClipboardSync};
 use jhdesk_host::encoder::{PassthroughTestEncoder, VideoCodec};
 use jhdesk_host::input::{GuardedInputDispatcher, InputSink};
@@ -241,6 +241,7 @@ async fn webrtc_loopback_streams_control_input_clipboard_file_and_releases_stuck
 
     let TestHarness {
         manager,
+        capture,
         mut input_rx,
         clipboard,
         power,
@@ -328,13 +329,14 @@ async fn webrtc_loopback_streams_control_input_clipboard_file_and_releases_stuck
         })
     }));
 
-    let (file_frame_tx, mut file_frame_rx) = mpsc::unbounded_channel::<FileChunkFrame>();
+    let (file_frame_tx, mut file_frame_rx) = mpsc::unbounded_channel::<(usize, FileChunkFrame)>();
     files_dc.on_message(Box::new(move |msg: DataChannelMessage| {
         let tx = file_frame_tx.clone();
         Box::pin(async move {
             if !msg.is_string {
+                let raw_len = msg.data.len();
                 if let Ok(frame) = FileChunkFrame::decode(&msg.data) {
-                    let _ = tx.send(frame);
+                    let _ = tx.send((raw_len, frame));
                 }
             }
         })
@@ -415,6 +417,7 @@ async fn webrtc_loopback_streams_control_input_clipboard_file_and_releases_stuck
     assert!(saw_hello, "expected Hello on control channel");
     assert!(saw_display_list, "expected DisplayList on control channel");
     assert_eq!(power.lock().await.connected_count, 1);
+    assert!(capture.lock().await.is_streaming());
 
     // 3. Send MetaLeft key press over "input".
     let press_event = InputEvent::Key {
@@ -576,8 +579,12 @@ async fn webrtc_loopback_streams_control_input_clipboard_file_and_releases_stuck
                         _ => {}
                     }
                 }
-                Some(frame) = file_frame_rx.recv() => {
+                Some((raw_len, frame)) = file_frame_rx.recv() => {
                     if frame.transfer_id == 9 {
+                        assert!(
+                            raw_len <= DEFAULT_OUTGOING_CHUNK_BYTES + FILE_FRAME_HEADER_LEN,
+                            "outgoing wire frame exceeded 32 KiB + header: {raw_len}"
+                        );
                         let is_last = (frame.flags & FILE_FLAG_LAST_CHUNK) != 0;
                         dl_chunks.insert(frame.seq, frame.payload);
                         if is_last {
@@ -626,6 +633,7 @@ async fn webrtc_loopback_streams_control_input_clipboard_file_and_releases_stuck
         }
     })
     .await?;
+    assert!(!capture.lock().await.is_streaming());
 
     host_ice_task.abort();
     client_ice_task.abort();
@@ -817,7 +825,7 @@ struct ConnectedClient {
     input_dc: Arc<webrtc::data_channel::RTCDataChannel>,
     control_dc: Arc<webrtc::data_channel::RTCDataChannel>,
     control_rx: mpsc::UnboundedReceiver<ControlMessage>,
-    file_rx: mpsc::UnboundedReceiver<FileChunkFrame>,
+    file_rx: mpsc::UnboundedReceiver<(usize, FileChunkFrame)>,
     host_ice_task: tokio::task::JoinHandle<()>,
     client_ice_task: tokio::task::JoinHandle<()>,
 }
@@ -892,13 +900,14 @@ async fn connect_data_client(
         })
     }));
 
-    let (file_tx, file_rx) = mpsc::unbounded_channel::<FileChunkFrame>();
+    let (file_tx, file_rx) = mpsc::unbounded_channel::<(usize, FileChunkFrame)>();
     files_dc.on_message(Box::new(move |msg: DataChannelMessage| {
         let tx = file_tx.clone();
         Box::pin(async move {
             if !msg.is_string {
+                let raw_len = msg.data.len();
                 if let Ok(frame) = FileChunkFrame::decode(&msg.data) {
-                    let _ = tx.send(frame);
+                    let _ = tx.send((raw_len, frame));
                 }
             }
         })
@@ -1022,8 +1031,12 @@ async fn webrtc_large_download_over_512kib_and_select_display_updates_input_sink
                         _ => {}
                     }
                 }
-                Some(frame) = client.file_rx.recv() => {
+                Some((raw_len, frame)) = client.file_rx.recv() => {
                     if frame.transfer_id == 77 {
+                        assert!(
+                            raw_len <= DEFAULT_OUTGOING_CHUNK_BYTES + FILE_FRAME_HEADER_LEN,
+                            "outgoing wire frame exceeded 32 KiB + header: {raw_len}"
+                        );
                         let is_last = (frame.flags & FILE_FLAG_LAST_CHUNK) != 0;
                         dl_chunks.insert(frame.seq, frame.payload);
                         if !is_last {
@@ -1184,6 +1197,101 @@ async fn webrtc_session_replacement_does_not_clear_new_session_input_or_power() 
     client1.client_ice_task.abort();
     client2.host_ice_task.abort();
     client2.client_ice_task.abort();
+    manager.close_active_session().await;
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_session_for_device_closes_matching_session_and_leaves_other_device_untouched(
+) -> TestResult {
+    let root = temp_dir_path("revoke-device");
+    let receive_dir = root.join("downloads");
+    let browse_root = root.join("browse");
+    fs::create_dir_all(&receive_dir)?;
+    fs::create_dir_all(&browse_root)?;
+
+    let TestHarness {
+        manager,
+        mut input_rx,
+        power,
+        ..
+    } = build_manager(receive_dir, browse_root)?;
+
+    // 1. Connect dev-alpha and hold MetaLeft.
+    let client_alpha = connect_data_client(&manager, "dev-alpha").await?;
+    let meta_press = InputEvent::Key {
+        code: KeyCode::MetaLeft,
+        pressed: true,
+    };
+    let meta_release = InputEvent::Key {
+        code: KeyCode::MetaLeft,
+        pressed: false,
+    };
+    client_alpha
+        .input_dc
+        .send_text(serde_json::to_string(&meta_press)?)
+        .await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), input_rx.recv()).await?,
+        Some(meta_press)
+    );
+    assert!(power.lock().await.active);
+
+    // 2. Revoking a different device returns false and leaves dev-alpha untouched.
+    assert!(!manager.close_session_for_device("dev-other").await);
+    assert!(power.lock().await.active);
+    assert!(timeout(Duration::from_millis(200), input_rx.recv()).await.is_err());
+
+    // 3. Revoking dev-alpha closes its session, releases MetaLeft, and drops power assertion.
+    assert!(manager.close_session_for_device("dev-alpha").await);
+    assert_eq!(
+        timeout(Duration::from_secs(2), input_rx.recv()).await?,
+        Some(meta_release)
+    );
+    {
+        let p = power.lock().await;
+        assert_eq!(p.closed_count, 1);
+        assert!(!p.active);
+    }
+    assert!(!manager.close_session_for_device("dev-alpha").await);
+
+    // 4. Connect dev-beta and hold KeyA; revoking dev-alpha must leave dev-beta untouched.
+    let client_beta = connect_data_client(&manager, "dev-beta").await?;
+    let key_a_press = InputEvent::Key {
+        code: KeyCode::KeyA,
+        pressed: true,
+    };
+    let key_a_release = InputEvent::Key {
+        code: KeyCode::KeyA,
+        pressed: false,
+    };
+    client_beta
+        .input_dc
+        .send_text(serde_json::to_string(&key_a_press)?)
+        .await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), input_rx.recv()).await?,
+        Some(key_a_press)
+    );
+
+    assert!(!manager.close_session_for_device("dev-alpha").await);
+    assert!(power.lock().await.active);
+    assert!(timeout(Duration::from_millis(200), input_rx.recv()).await.is_err());
+
+    assert!(manager.close_session_for_device("dev-beta").await);
+    assert_eq!(
+        timeout(Duration::from_secs(2), input_rx.recv()).await?,
+        Some(key_a_release)
+    );
+    assert!(!power.lock().await.active);
+
+    client_alpha.host_ice_task.abort();
+    client_alpha.client_ice_task.abort();
+    client_beta.host_ice_task.abort();
+    client_beta.client_ice_task.abort();
+    let _ = client_alpha.pc.close().await;
+    let _ = client_beta.pc.close().await;
     manager.close_active_session().await;
     let _ = fs::remove_dir_all(&root);
     Ok(())

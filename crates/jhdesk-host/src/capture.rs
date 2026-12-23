@@ -9,11 +9,12 @@ use crate::HostError;
 #[derive(Debug, Default)]
 struct LatestFrameInner {
     latest: Option<RawVideoFrame>,
+    active_consumer: bool,
     closed: bool,
 }
 
 /// Bounded single-slot frame handoff keeping only the newest captured frame so
-/// capture-to-encode latency stays at most 1 frame and closed consumers skip copies.
+/// capture-to-encode latency stays at most 1 frame and idle/closed consumers skip copies.
 #[derive(Debug, Clone, Default)]
 pub struct LatestFrameSlot {
     inner: Arc<Mutex<LatestFrameInner>>,
@@ -31,11 +32,29 @@ impl LatestFrameSlot {
             .unwrap_or(false)
     }
 
+    pub fn is_consuming(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| !guard.closed && guard.active_consumer)
+            .unwrap_or(false)
+    }
+
+    pub fn set_consuming(&self, active: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if !guard.closed {
+                guard.active_consumer = active;
+                if !active {
+                    guard.latest = None;
+                }
+            }
+        }
+    }
+
     pub fn publish(&self, frame: RawVideoFrame) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
-        if guard.closed {
+        if guard.closed || !guard.active_consumer {
             return false;
         }
         guard.latest = Some(frame);
@@ -56,6 +75,7 @@ impl LatestFrameSlot {
     pub fn close(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.closed = true;
+            guard.active_consumer = false;
             guard.latest = None;
         }
     }
@@ -96,6 +116,12 @@ pub trait CaptureSource: Send {
     fn active_display_id(&self) -> Option<u32>;
     fn next_frame(&mut self) -> Result<Option<RawVideoFrame>, HostError>;
     fn handle_reconfiguration(&mut self) -> Result<DisplayReconfigOutcome, HostError>;
+    fn set_streaming(&mut self, _active: bool) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn is_streaming(&self) -> bool {
+        true
+    }
 }
 
 pub fn resolve_reconfiguration(
@@ -129,6 +155,7 @@ pub struct SyntheticCaptureSource {
     active_display_id: u32,
     frame_counter: u64,
     target_fps: u32,
+    streaming: bool,
 }
 
 impl SyntheticCaptureSource {
@@ -144,6 +171,7 @@ impl SyntheticCaptureSource {
             active_display_id,
             frame_counter: 0,
             target_fps: 60,
+            streaming: true,
         })
     }
 
@@ -174,6 +202,9 @@ impl CaptureSource for SyntheticCaptureSource {
     }
 
     fn next_frame(&mut self) -> Result<Option<RawVideoFrame>, HostError> {
+        if !self.streaming {
+            return Ok(None);
+        }
         let active = self
             .displays
             .iter()
@@ -233,6 +264,15 @@ impl CaptureSource for SyntheticCaptureSource {
         self.active_display_id = outcome.active_display_id;
         Ok(outcome)
     }
+
+    fn set_streaming(&mut self, active: bool) -> Result<(), HostError> {
+        self.streaming = active;
+        Ok(())
+    }
+
+    fn is_streaming(&self) -> bool {
+        self.streaming
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -266,7 +306,7 @@ mod macos_capture {
             sample_buffer: CMSampleBuffer,
             of_type: SCStreamOutputType,
         ) {
-            if !matches!(of_type, SCStreamOutputType::Screen) || !self.slot.is_open() {
+            if !matches!(of_type, SCStreamOutputType::Screen) || !self.slot.is_consuming() {
                 return;
             }
             if let Some(pixel_buffer) = sample_buffer.pixel_buffer() {
@@ -410,6 +450,7 @@ mod macos_capture {
             self.stop_capture();
 
             let slot = LatestFrameSlot::new();
+            slot.set_consuming(true);
             let mut stream = SCStream::new(&filter, &config)
                 .map_err(|err| HostError::Capture(format!("SCStream::new failed: {err}")))?;
             if let Err(err) = stream.add_output_handler(
@@ -504,6 +545,31 @@ mod macos_capture {
                 self.active_display_id = Some(outcome.active_display_id);
             }
             Ok(outcome)
+        }
+
+        fn set_streaming(&mut self, active: bool) -> Result<(), HostError> {
+            if active {
+                if self.stream.is_none() {
+                    self.start_capture()?;
+                }
+                if let Some(slot) = self.frame_slot.as_ref() {
+                    slot.set_consuming(true);
+                }
+            } else {
+                if let Some(slot) = self.frame_slot.as_ref() {
+                    slot.set_consuming(false);
+                }
+                self.stop_capture();
+            }
+            Ok(())
+        }
+
+        fn is_streaming(&self) -> bool {
+            self.stream.is_some()
+                && self
+                    .frame_slot
+                    .as_ref()
+                    .is_some_and(LatestFrameSlot::is_consuming)
         }
     }
 }

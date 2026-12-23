@@ -12,6 +12,7 @@ use crate::protocol::{DirEntryInfo, FileChunkFrame, MAX_FILE_CHUNK_BYTES};
 use crate::CoreError;
 
 pub const FILE_FLAG_LAST_CHUNK: u8 = 0x01;
+pub const DEFAULT_OUTGOING_CHUNK_BYTES: usize = 32_768;
 
 const PART_NONCE_BYTES: usize = 8;
 
@@ -251,6 +252,7 @@ pub struct OutgoingFileTransfer {
     transfer_id: u64,
     total_bytes: u64,
     sha256_hex: String,
+    chunk_size: usize,
     credits: u32,
     next_seq: u64,
     bytes_read: u64,
@@ -259,6 +261,27 @@ pub struct OutgoingFileTransfer {
 
 impl OutgoingFileTransfer {
     pub fn open(path: &Path, transfer_id: u64, initial_credits: u32) -> Result<Self, CoreError> {
+        Self::open_with_chunk_size(
+            path,
+            transfer_id,
+            initial_credits,
+            DEFAULT_OUTGOING_CHUNK_BYTES,
+        )
+    }
+
+    pub fn open_with_chunk_size(
+        path: &Path,
+        transfer_id: u64,
+        initial_credits: u32,
+        chunk_size: usize,
+    ) -> Result<Self, CoreError> {
+        if chunk_size == 0 {
+            return Err(CoreError::InvalidFrame);
+        }
+        if chunk_size > MAX_FILE_CHUNK_BYTES {
+            return Err(CoreError::PayloadTooLarge);
+        }
+
         let mut file = File::open(path).map_err(|err| CoreError::Io(err.to_string()))?;
         let meta = file
             .metadata()
@@ -294,6 +317,7 @@ impl OutgoingFileTransfer {
             transfer_id,
             total_bytes,
             sha256_hex,
+            chunk_size,
             credits: initial_credits,
             next_seq: 0,
             bytes_read: 0,
@@ -344,7 +368,7 @@ impl OutgoingFileTransfer {
 
         let remaining = self.total_bytes.saturating_sub(self.bytes_read);
         let max_chunk_u64 =
-            u64::try_from(MAX_FILE_CHUNK_BYTES).map_err(|_| CoreError::PayloadTooLarge)?;
+            u64::try_from(self.chunk_size).map_err(|_| CoreError::PayloadTooLarge)?;
         let to_read = usize::try_from(remaining.min(max_chunk_u64))
             .map_err(|_| CoreError::PayloadTooLarge)?;
 

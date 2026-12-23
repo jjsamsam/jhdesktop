@@ -26,7 +26,12 @@ import {
   type InputEvent,
 } from "../protocol";
 import { buildSignalWsUrl, ReconnectBackoff } from "../rtc";
-import { ShortcutBarController } from "../shortcut_bar";
+import {
+  registerReleaseLifecycleListeners,
+  ShortcutBarController,
+  type LifecycleEventTarget,
+  type VisibilityDocumentTarget,
+} from "../shortcut_bar";
 import { mapViewportPointToNormalized, TouchController } from "../touch";
 
 function createMemoryStorage(): StorageLike {
@@ -372,6 +377,77 @@ describe("ShortcutBarController", () => {
     bar.handleDisconnect();
     expect(bar.getActiveModifiers().size).toBe(0);
     expect(events.at(-1)).toEqual({ type: "ReleaseAll" });
+  });
+
+  test("window blur, pagehide, and visibilitychange release held modifiers", () => {
+    const createTarget = () => {
+      const listeners = new Map<string, Set<() => void>>();
+      const target: LifecycleEventTarget & { dispatch: (type: string) => void } = {
+        addEventListener(type, listener) {
+          let set = listeners.get(type);
+          if (!set) {
+            set = new Set();
+            listeners.set(type, set);
+          }
+          set.add(listener);
+        },
+        removeEventListener(type, listener) {
+          listeners.get(type)?.delete(listener);
+        },
+        dispatch(type) {
+          for (const listener of listeners.get(type) ?? []) {
+            listener();
+          }
+        },
+      };
+      return target;
+    };
+
+    const win = createTarget();
+    const docBase = createTarget();
+    let hidden = false;
+    const doc: VisibilityDocumentTarget & { dispatch: (type: string) => void } = {
+      get hidden() {
+        return hidden;
+      },
+      addEventListener: (t, l) => docBase.addEventListener(t, l),
+      removeEventListener: (t, l) => docBase.removeEventListener(t, l),
+      dispatch: (t) => docBase.dispatch(t),
+    };
+
+    const events: InputEvent[] = [];
+    const bar = new ShortcutBarController((event) => events.push(event));
+    const detach = registerReleaseLifecycleListeners(win, doc, () => bar);
+
+    // Cmd+Tab / Split View blur releases held modifier immediately
+    bar.toggleModifier("MetaLeft");
+    win.dispatch("blur");
+    expect(bar.getActiveModifiers().size).toBe(0);
+    expect(events.at(-1)).toEqual({ type: "ReleaseAll" });
+
+    // pagehide releases held modifier
+    bar.toggleModifier("ShiftLeft");
+    win.dispatch("pagehide");
+    expect(bar.getActiveModifiers().size).toBe(0);
+    expect(events.at(-1)).toEqual({ type: "ReleaseAll" });
+
+    // visibilitychange releases only when hidden
+    events.length = 0;
+    bar.toggleModifier("ControlLeft");
+    hidden = false;
+    doc.dispatch("visibilitychange");
+    expect(bar.getActiveModifiers().has("ControlLeft")).toBe(true);
+    hidden = true;
+    doc.dispatch("visibilitychange");
+    expect(bar.getActiveModifiers().size).toBe(0);
+    expect(events.at(-1)).toEqual({ type: "ReleaseAll" });
+
+    detach();
+    events.length = 0;
+    bar.toggleModifier("AltLeft");
+    win.dispatch("blur");
+    expect(bar.getActiveModifiers().has("AltLeft")).toBe(true);
+    expect(events).toEqual([{ type: "Key", code: "AltLeft", pressed: true }]);
   });
 });
 

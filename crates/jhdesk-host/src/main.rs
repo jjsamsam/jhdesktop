@@ -283,7 +283,9 @@ mod macos_app {
     use jhdesk_host::macos::power::{check_macos_permissions, PowerManager};
     use jhdesk_host::network::load_or_provision_tls;
     use jhdesk_host::rtc::{MacOsPowerHook, RtcHostDeps, RtcSessionConfig, RtcSessionManager};
-    use jhdesk_host::server::{run_https_server, ServerState, SignalHandler};
+    use jhdesk_host::server::{
+        bind_tcp_listener, run_https_server_with_listener, ServerState, SignalHandler,
+    };
     use jhdesk_host::tray::{TrayController, TrayDeviceItem, TrayEffect, TraySnapshot};
     use jhdesk_host::HostError;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -377,12 +379,8 @@ mod macos_app {
             tracing::warn!(error = %err, "failed to apply initial idle-sleep prevention");
         }
 
-        let mut capture = MacOsCaptureSource::new();
-        if perms.screen_recording {
-            if let Err(err) = capture.start_capture() {
-                tracing::warn!(error = %err, "initial ScreenCaptureKit start failed");
-            }
-        } else {
+        let capture = MacOsCaptureSource::new();
+        if !perms.screen_recording {
             tracing::warn!("Screen Recording permission not granted yet");
         }
 
@@ -459,7 +457,9 @@ mod macos_app {
 
         let ip = opts.bind_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let addr = SocketAddr::new(ip, config.listen_port);
-        let tailscale_url = Some(format!("https://{fqdn}:{}", config.listen_port));
+        let listener = bind_tcp_listener(addr)?;
+        let bound_addr = listener.local_addr().unwrap_or(addr);
+        let tailscale_url = Some(format!("https://{fqdn}:{}", bound_addr.port()));
 
         let _display_observer = match DisplayObserver::register() {
             Ok((observer, mut rx)) => {
@@ -479,14 +479,16 @@ mod macos_app {
             }
         };
 
+        let (server_err_tx, mut server_err_rx) = tokio::sync::mpsc::unbounded_channel::<HostError>();
         let _server_task = rt.spawn(async move {
-            if let Err(err) = run_https_server(addr, &tls, state).await {
+            if let Err(err) = run_https_server_with_listener(listener, &tls, state).await {
                 tracing::error!(error = %err, "HTTPS signaling server stopped unexpectedly");
+                let _ = server_err_tx.send(err);
             }
         });
 
         let snapshot = TraySnapshot {
-            status_text: format!("실행 중 ({addr})"),
+            status_text: format!("실행 중 ({bound_addr})"),
             tailscale_url,
             screen_recording_granted: perms.screen_recording,
             accessibility_granted: perms.accessibility,
@@ -502,6 +504,16 @@ mod macos_app {
         let mut should_quit = false;
 
         while !should_quit {
+            while let Ok(err) = server_err_rx.try_recv() {
+                tracing::error!(error = %err, "surfacing HTTPS server error in tray");
+                let mut next_snapshot = tray.state().snapshot().clone();
+                next_snapshot.status_text = format!("오류 ({err})");
+                tray.state_mut().update_snapshot(next_snapshot);
+                if let Err(sync_err) = tray.sync_menu() {
+                    tracing::error!(error = %sync_err, "failed to sync tray menu after server error");
+                }
+            }
+
             while let Ok(event) = menu_rx.try_recv() {
                 let menu_id = event.id.0.as_str();
                 let effect_opt = {
@@ -540,7 +552,17 @@ mod macos_app {
                         }
                     }
                     TrayEffect::DeviceRevoked { device_id, removed } => {
-                        tracing::info!(device_id = %device_id, removed, "device revocation processed");
+                        let session_closed = if removed {
+                            rt.block_on(rtc.close_session_for_device(&device_id))
+                        } else {
+                            false
+                        };
+                        tracing::info!(
+                            device_id = %device_id,
+                            removed,
+                            session_closed,
+                            "device revocation processed"
+                        );
                     }
                     TrayEffect::PreventIdleSleepChanged(enabled) => {
                         if let Err(err) = idle_power.set_idle_sleep_prevention(enabled) {

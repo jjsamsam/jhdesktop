@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use jhdesk_core::clipboard::{ClipboardGuard, ClipboardOrigin, MAX_CLIPBOARD_BYTES};
 use jhdesk_core::file_transfer::{
     list_directory_safe, sanitize_receive_path, IncomingFileTransfer, OutgoingFileTransfer,
-    FILE_FLAG_LAST_CHUNK,
+    DEFAULT_OUTGOING_CHUNK_BYTES, FILE_FLAG_LAST_CHUNK,
 };
-use jhdesk_core::protocol::{FileChunkFrame, MAX_FILE_CHUNK_BYTES};
+use jhdesk_core::protocol::{FileChunkFrame, FILE_FRAME_HEADER_LEN, MAX_FILE_CHUNK_BYTES};
 use jhdesk_core::CoreError;
 use sha2::{Digest, Sha256};
 
@@ -342,12 +342,16 @@ fn incoming_file_transfer_verifies_sha256_commits_atomically_and_cleans_part_on_
 #[test]
 fn outgoing_file_transfer_respects_credits_flags_last_chunk_and_round_trips(
 ) -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(DEFAULT_OUTGOING_CHUNK_BYTES, 32_768);
+    let max_wire_frame = DEFAULT_OUTGOING_CHUNK_BYTES + FILE_FRAME_HEADER_LEN;
+    assert_eq!(max_wire_frame, 32_792);
+
     let dir = TestDir::new("outgoing")?;
     let src_path = dir.path().join("source.bin");
     let recv_dir = dir.path().join("recv");
     fs::create_dir(&recv_dir)?;
 
-    let payload: Vec<u8> = (0..(MAX_FILE_CHUNK_BYTES * 2 + 5))
+    let payload: Vec<u8> = (0..(DEFAULT_OUTGOING_CHUNK_BYTES * 2 + 5))
         .map(|i| u8::try_from((i * 7) % 256).unwrap_or(0))
         .collect();
     fs::write(&src_path, &payload)?;
@@ -366,26 +370,30 @@ fn outgoing_file_transfer_respects_credits_flags_last_chunk_and_round_trips(
         outgoing.sha256_hex().to_owned(),
     )?;
 
-    // Credit 1: yields chunk 0 only, then pauses until more credits arrive.
+    // Credit 1: yields chunk 0 only (32 KiB), then pauses until more credits arrive.
     let first = outgoing.next_chunk()?.ok_or("expected chunk 0")?;
     assert_eq!(first.transfer_id, 42);
     assert_eq!(first.seq, 0);
     assert_eq!(first.flags, 0);
-    assert_eq!(first.payload.len(), MAX_FILE_CHUNK_BYTES);
+    assert_eq!(first.payload.len(), DEFAULT_OUTGOING_CHUNK_BYTES);
     assert_eq!(outgoing.next_chunk()?, None);
 
-    let decoded_0 = FileChunkFrame::decode(&first.encode()?)?;
+    let encoded_0 = first.encode()?;
+    assert!(encoded_0.len() <= max_wire_frame);
+    let decoded_0 = FileChunkFrame::decode(&encoded_0)?;
     incoming.write_chunk(decoded_0.seq, &decoded_0.payload)?;
 
-    // Add 1 credit: yields chunk 1 only.
+    // Add 1 credit: yields chunk 1 only (32 KiB).
     outgoing.add_credits(1);
     let second = outgoing.next_chunk()?.ok_or("expected chunk 1")?;
     assert_eq!(second.seq, 1);
     assert_eq!(second.flags, 0);
-    assert_eq!(second.payload.len(), MAX_FILE_CHUNK_BYTES);
+    assert_eq!(second.payload.len(), DEFAULT_OUTGOING_CHUNK_BYTES);
     assert_eq!(outgoing.next_chunk()?, None);
 
-    let decoded_1 = FileChunkFrame::decode(&second.encode()?)?;
+    let encoded_1 = second.encode()?;
+    assert!(encoded_1.len() <= max_wire_frame);
+    let decoded_1 = FileChunkFrame::decode(&encoded_1)?;
     incoming.write_chunk(decoded_1.seq, &decoded_1.payload)?;
 
     // Add extra credits: yields final chunk with FILE_FLAG_LAST_CHUNK, then None.
@@ -396,21 +404,48 @@ fn outgoing_file_transfer_respects_credits_flags_last_chunk_and_round_trips(
     assert_eq!(third.payload.len(), 5);
     assert_eq!(outgoing.next_chunk()?, None);
 
-    let decoded_2 = FileChunkFrame::decode(&third.encode()?)?;
+    let encoded_2 = third.encode()?;
+    assert!(encoded_2.len() <= max_wire_frame);
+    let decoded_2 = FileChunkFrame::decode(&encoded_2)?;
     incoming.write_chunk(decoded_2.seq, &decoded_2.payload)?;
 
     let final_path = incoming.finish()?;
     assert_eq!(fs::read(&final_path)?, payload);
 
-    // Exact 64 KiB file produces exactly one chunk marked LAST.
+    // Exact 32 KiB file produces exactly one chunk marked LAST.
     let exact_path = dir.path().join("exact.bin");
-    fs::write(&exact_path, vec![0xAB; MAX_FILE_CHUNK_BYTES])?;
+    fs::write(&exact_path, vec![0xAB; DEFAULT_OUTGOING_CHUNK_BYTES])?;
     let mut exact_tx = OutgoingFileTransfer::open(&exact_path, 43, 2)?;
     let only = exact_tx.next_chunk()?.ok_or("expected exact chunk")?;
     assert_eq!(only.seq, 0);
     assert_eq!(only.flags, FILE_FLAG_LAST_CHUNK);
-    assert_eq!(only.payload.len(), MAX_FILE_CHUNK_BYTES);
+    assert_eq!(only.payload.len(), DEFAULT_OUTGOING_CHUNK_BYTES);
+    assert!(only.encode()?.len() <= max_wire_frame);
     assert_eq!(exact_tx.next_chunk()?, None);
+
+    // Explicit open_with_chunk_size supports custom sizes within 1..=MAX_FILE_CHUNK_BYTES.
+    let custom_path = dir.path().join("custom.bin");
+    fs::write(&custom_path, vec![0xCD; MAX_FILE_CHUNK_BYTES])?;
+    assert_eq!(
+        OutgoingFileTransfer::open_with_chunk_size(&custom_path, 45, 1, 0).err(),
+        Some(CoreError::InvalidFrame)
+    );
+    assert_eq!(
+        OutgoingFileTransfer::open_with_chunk_size(
+            &custom_path,
+            45,
+            1,
+            MAX_FILE_CHUNK_BYTES + 1
+        )
+        .err(),
+        Some(CoreError::PayloadTooLarge)
+    );
+    let mut custom_tx =
+        OutgoingFileTransfer::open_with_chunk_size(&custom_path, 45, 1, MAX_FILE_CHUNK_BYTES)?;
+    let full = custom_tx.next_chunk()?.ok_or("expected custom chunk")?;
+    assert_eq!(full.payload.len(), MAX_FILE_CHUNK_BYTES);
+    assert_eq!(full.flags, FILE_FLAG_LAST_CHUNK);
+    assert_eq!(custom_tx.next_chunk()?, None);
 
     // Zero-byte file produces one empty chunk marked LAST.
     let empty_path = dir.path().join("empty.bin");

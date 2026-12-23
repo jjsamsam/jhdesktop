@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -142,10 +143,20 @@ where
     pub power: Arc<Mutex<P>>,
 }
 
+enum IncomingTransferSlot {
+    Pending,
+    Active(Arc<Mutex<Option<IncomingFileTransfer>>>),
+}
+
 struct OutgoingTransferHandle {
     transfer: Arc<Mutex<Option<OutgoingFileTransfer>>>,
     credit_notify: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
+}
+
+enum OutgoingTransferSlot {
+    Pending { cancelled: Arc<AtomicBool> },
+    Active(OutgoingTransferHandle),
 }
 
 struct SessionRuntime {
@@ -158,8 +169,8 @@ struct SessionRuntime {
     control_dc: Mutex<Option<Arc<RTCDataChannel>>>,
     files_dc: Mutex<Option<Arc<RTCDataChannel>>>,
     files_low_notify: Arc<Notify>,
-    incoming_transfers: Mutex<BTreeMap<u64, IncomingFileTransfer>>,
-    outgoing_transfers: Mutex<BTreeMap<u64, OutgoingTransferHandle>>,
+    incoming_transfers: Mutex<BTreeMap<u64, IncomingTransferSlot>>,
+    outgoing_transfers: Mutex<BTreeMap<u64, OutgoingTransferSlot>>,
     quality: Mutex<AdaptiveQualityController>,
 }
 
@@ -170,6 +181,55 @@ impl SessionRuntime {
             return;
         };
         send_control_on_dc(&dc, msg).await;
+    }
+
+    async fn reserve_incoming_transfer(&self, transfer_id: u64) -> bool {
+        let mut map = self.incoming_transfers.lock().await;
+        match map.entry(transfer_id) {
+            Entry::Vacant(slot) => {
+                slot.insert(IncomingTransferSlot::Pending);
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
+    }
+
+    async fn reserve_outgoing_transfer(&self, transfer_id: u64) -> Option<Arc<AtomicBool>> {
+        let mut map = self.outgoing_transfers.lock().await;
+        match map.entry(transfer_id) {
+            Entry::Vacant(slot) => {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                slot.insert(OutgoingTransferSlot::Pending {
+                    cancelled: Arc::clone(&cancelled),
+                });
+                Some(cancelled)
+            }
+            Entry::Occupied(_) => None,
+        }
+    }
+
+    async fn dispatch_input_if_active<S: InputSink + 'static>(
+        &self,
+        event: &InputEvent,
+        input: &Arc<Mutex<GuardedInputDispatcher<S>>>,
+        active_slot: &Mutex<Option<Arc<SessionRuntime>>>,
+    ) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let slot = active_slot.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let is_active = slot
+            .as_ref()
+            .is_some_and(|current| current.session_id == self.session_id);
+        if !is_active {
+            return;
+        }
+        if let Err(err) = input.lock().await.dispatch(event) {
+            tracing::warn!(error = %err, "input dispatch failed");
+        }
     }
 
     async fn release_input<S: InputSink + 'static>(
@@ -211,7 +271,7 @@ impl SessionRuntime {
 
         let _ = self.shutdown_tx.send(true);
 
-        // Verify ownership and release shared input/power while holding `active_slot`
+        // Verify ownership and release shared input/power/capture while holding `active_slot`
         // so a stale session teardown can never clear a replacement session's state.
         {
             let mut slot = active_slot.lock().await;
@@ -221,34 +281,66 @@ impl SessionRuntime {
             if was_active {
                 deps.input.lock().await.on_session_closed();
                 deps.power.lock().await.on_session_closed();
+                if let Err(err) = deps.capture.lock().await.set_streaming(false) {
+                    tracing::warn!(error = %err, "capture stop failed on session close");
+                }
                 *slot = None;
             }
         }
 
-        let incoming: Vec<IncomingFileTransfer> = {
+        let incoming: Vec<IncomingTransferSlot> = {
             let mut map = self.incoming_transfers.lock().await;
             std::mem::take(&mut *map).into_values().collect()
         };
-        for transfer in incoming {
-            if let Err(err) = transfer.cancel() {
-                tracing::warn!(error = %err, "failed to cancel in-flight upload during cleanup");
+        for entry in incoming {
+            if let IncomingTransferSlot::Active(arc) = entry {
+                let mut guard = arc.lock_owned().await;
+                if let Some(transfer) = guard.take() {
+                    drop(guard);
+                    cancel_incoming_blocking(transfer, "cleanup").await;
+                }
             }
         }
 
-        let outgoing: Vec<OutgoingTransferHandle> = {
+        let outgoing: Vec<OutgoingTransferSlot> = {
             let mut map = self.outgoing_transfers.lock().await;
             std::mem::take(&mut *map).into_values().collect()
         };
-        for handle in outgoing {
-            handle.cancelled.store(true, Ordering::Release);
-            handle.credit_notify.notify_one();
-            let _ = handle.transfer.lock().await.take();
+        for entry in outgoing {
+            match entry {
+                OutgoingTransferSlot::Pending { cancelled } => {
+                    cancelled.store(true, Ordering::Release);
+                }
+                OutgoingTransferSlot::Active(handle) => {
+                    handle.cancelled.store(true, Ordering::Release);
+                    handle.credit_notify.notify_one();
+                    if let Some(transfer) = handle.transfer.lock().await.take() {
+                        drop_outgoing_blocking(transfer).await;
+                    }
+                }
+            }
         }
 
         if let Err(err) = self.pc.close().await {
             tracing::debug!(error = %err, "peer connection close returned error");
         }
     }
+}
+
+async fn cancel_incoming_blocking(transfer: IncomingFileTransfer, context: &'static str) {
+    match tokio::task::spawn_blocking(move || transfer.cancel()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, context, "failed to cancel in-flight upload");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, context, "upload cancel task failed");
+        }
+    }
+}
+
+async fn drop_outgoing_blocking(transfer: OutgoingFileTransfer) {
+    let _ = tokio::task::spawn_blocking(move || drop(transfer)).await;
 }
 
 pub struct RtcSessionManager<C, E, S, B, P>
@@ -324,6 +416,24 @@ where
             session
                 .close_and_cleanup(&self.deps, &self.active_session)
                 .await;
+        }
+    }
+
+    pub async fn close_session_for_device(&self, device_id: &str) -> bool {
+        let existing = {
+            let slot = self.active_session.lock().await;
+            match slot.as_ref() {
+                Some(session) if session.device_id == device_id => Some(Arc::clone(session)),
+                _ => None,
+            }
+        };
+        if let Some(session) = existing {
+            session
+                .close_and_cleanup(&self.deps, &self.active_session)
+                .await;
+            true
+        } else {
+            false
         }
     }
 
@@ -445,41 +555,61 @@ where
         // Register the video track BEFORE `set_remote_description(offer)` so Unified Plan
         // associates the offer's `m=video` transceiver with our sender (instead of creating
         // a detached extra transceiver whose SSRC never appears in the SDP answer).
-        let video_track_and_sender = if offer_info.has_video {
-            let mime_type = codec_mime_type(offer_info.codec);
-            let track = Arc::new(TrackLocalStaticSample::new(
-                RTCRtpCodecCapability {
-                    mime_type: mime_type.to_owned(),
-                    clock_rate: 90_000,
-                    ..Default::default()
-                },
-                "video".to_owned(),
-                "jhdesk".to_owned(),
-            ));
-            let sender = pc
-                .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
+        // Any error after callback registration must close `pc` to break the `Arc` cycle.
+        let negotiated = async {
+            let video_track_and_sender = if offer_info.has_video {
+                let mime_type = codec_mime_type(offer_info.codec);
+                let track = Arc::new(TrackLocalStaticSample::new(
+                    RTCRtpCodecCapability {
+                        mime_type: mime_type.to_owned(),
+                        clock_rate: 90_000,
+                        ..Default::default()
+                    },
+                    "video".to_owned(),
+                    "jhdesk".to_owned(),
+                ));
+                let sender = pc
+                    .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
+                    .await
+                    .map_err(|err| HostError::Signaling(format!("add_track failed: {err}")))?;
+                Some((track, sender))
+            } else {
+                None
+            };
+
+            pc.set_remote_description(offer)
                 .await
-                .map_err(|err| HostError::Signaling(format!("add_track failed: {err}")))?;
-            Some((track, sender))
-        } else {
-            None
+                .map_err(|err| {
+                    HostError::Signaling(format!("set_remote_description failed: {err}"))
+                })?;
+
+            let answer = pc
+                .create_answer(None)
+                .await
+                .map_err(|err| HostError::Signaling(format!("create_answer failed: {err}")))?;
+            let answer_sdp = answer.sdp.clone();
+            pc.set_local_description(answer)
+                .await
+                .map_err(|err| {
+                    HostError::Signaling(format!("set_local_description failed: {err}"))
+                })?;
+
+            Ok::<_, HostError>((answer_sdp, video_track_and_sender))
+        }
+        .await;
+
+        let (answer_sdp, video_track_and_sender) = match negotiated {
+            Ok(result) => result,
+            Err(err) => {
+                session.closed.store(true, Ordering::Release);
+                let _ = session.shutdown_tx.send(true);
+                let _ = pc.close().await;
+                return Err(err);
+            }
         };
 
-        pc.set_remote_description(offer)
-            .await
-            .map_err(|err| HostError::Signaling(format!("set_remote_description failed: {err}")))?;
-
-        let answer = pc
-            .create_answer(None)
-            .await
-            .map_err(|err| HostError::Signaling(format!("create_answer failed: {err}")))?;
-        let answer_sdp = answer.sdp.clone();
-        pc.set_local_description(answer)
-            .await
-            .map_err(|err| HostError::Signaling(format!("set_local_description failed: {err}")))?;
-
         // Tear down any existing active session before installing the new one, and connect
-        // power while holding `active_session` so teardown/connect ordering stays atomic.
+        // power/capture while holding `active_session` so teardown/connect ordering stays atomic.
         loop {
             let previous = self.active_session.lock().await.clone();
             if let Some(old_session) = previous {
@@ -493,6 +623,11 @@ where
                 *slot = Some(Arc::clone(&session));
                 if let Err(err) = self.deps.power.lock().await.on_session_connected() {
                     tracing::warn!(error = %err, "power hook failed on session connect");
+                }
+                if offer_info.has_video {
+                    if let Err(err) = self.deps.capture.lock().await.set_streaming(true) {
+                        tracing::warn!(error = %err, "capture start failed on session connect");
+                    }
                 }
                 break;
             }
@@ -792,8 +927,12 @@ async fn wire_data_channel<C, E, S, B, P>(
         INPUT_CHANNEL_LABEL => {
             register_dc_close_cleanup(&dc, &session, &deps, &active_slot);
             let input = Arc::clone(&deps.input);
+            let s = Arc::clone(&session);
+            let slot = Arc::clone(&active_slot);
             dc.on_message(Box::new(move |msg: DataChannelMessage| {
                 let input = Arc::clone(&input);
+                let s = Arc::clone(&s);
+                let slot = Arc::clone(&slot);
                 Box::pin(async move {
                     if !msg.is_string {
                         return;
@@ -809,9 +948,7 @@ async fn wire_data_channel<C, E, S, B, P>(
                             return;
                         }
                     };
-                    if let Err(err) = input.lock().await.dispatch(&event) {
-                        tracing::warn!(error = %err, "input dispatch failed");
-                    }
+                    s.dispatch_input_if_active(&event, &input, &slot).await;
                 })
             }));
         }
@@ -849,10 +986,12 @@ async fn wire_data_channel<C, E, S, B, P>(
             let session_for_msg = Arc::clone(&session);
             let deps_for_msg = Arc::clone(&deps);
             let cfg_for_msg = Arc::clone(&config);
+            let slot_for_msg = Arc::clone(&active_slot);
             dc.on_message(Box::new(move |msg: DataChannelMessage| {
                 let s = Arc::clone(&session_for_msg);
                 let deps = Arc::clone(&deps_for_msg);
                 let cfg = Arc::clone(&cfg_for_msg);
+                let slot = Arc::clone(&slot_for_msg);
                 Box::pin(async move {
                     if !msg.is_string {
                         return;
@@ -871,7 +1010,7 @@ async fn wire_data_channel<C, E, S, B, P>(
                             return;
                         }
                     };
-                    handle_control_message(control, s, deps, cfg).await;
+                    handle_control_message(control, s, deps, cfg, slot).await;
                 })
             }));
         }
@@ -969,6 +1108,7 @@ async fn handle_control_message<C, E, S, B, P>(
     session: Arc<SessionRuntime>,
     deps: Arc<RtcHostDeps<C, E, S, B, P>>,
     config: Arc<RtcSessionConfig>,
+    active_slot: Arc<Mutex<Option<Arc<SessionRuntime>>>>,
 ) where
     C: CaptureSource + 'static,
     E: VideoEncoder + 'static,
@@ -976,6 +1116,10 @@ async fn handle_control_message<C, E, S, B, P>(
     B: ClipboardBackend + 'static,
     P: SessionPowerHook + 'static,
 {
+    if session.closed.load(Ordering::Acquire) {
+        return;
+    }
+
     match msg {
         ControlMessage::Hello {
             client_name,
@@ -989,18 +1133,37 @@ async fn handle_control_message<C, E, S, B, P>(
             );
         }
         ControlMessage::SelectDisplay { display_id } => {
-            let res: Result<Vec<DisplayInfo>, HostError> = {
-                let mut capture = deps.capture.lock().await;
-                match capture.select_display(display_id) {
-                    Ok(()) => capture.list_displays(),
-                    Err(err) => Err(err),
+            let outcome: Option<Result<Vec<DisplayInfo>, HostError>> = {
+                let slot = active_slot.lock().await;
+                if session.closed.load(Ordering::Acquire)
+                    || slot
+                        .as_ref()
+                        .is_none_or(|current| current.session_id != session.session_id)
+                {
+                    None
+                } else {
+                    let res = {
+                        let mut capture = deps.capture.lock().await;
+                        match capture.select_display(display_id) {
+                            Ok(()) => capture.list_displays(),
+                            Err(err) => Err(err),
+                        }
+                    };
+                    if let Ok(displays) = &res {
+                        if let Some(display) =
+                            displays.iter().find(|d| d.id == display_id).cloned()
+                        {
+                            deps.input.lock().await.set_active_display(display);
+                        }
+                    }
+                    Some(res)
                 }
+            };
+            let Some(res) = outcome else {
+                return;
             };
             match res {
                 Ok(displays) => {
-                    if let Some(display) = displays.iter().find(|d| d.id == display_id).cloned() {
-                        deps.input.lock().await.set_active_display(display);
-                    }
                     session.quality.lock().await.request_keyframe();
                     session
                         .send_control(&ControlMessage::DisplayList {
@@ -1023,7 +1186,19 @@ async fn handle_control_message<C, E, S, B, P>(
             session.quality.lock().await.request_keyframe();
         }
         ControlMessage::Clipboard(clip_msg) => {
-            if let Err(err) = deps.clipboard.lock().await.apply_remote(&clip_msg) {
+            let clip_outcome: Option<Result<bool, HostError>> = {
+                let slot = active_slot.lock().await;
+                if session.closed.load(Ordering::Acquire)
+                    || slot
+                        .as_ref()
+                        .is_none_or(|current| current.session_id != session.session_id)
+                {
+                    None
+                } else {
+                    Some(deps.clipboard.lock().await.apply_remote(&clip_msg))
+                }
+            };
+            if let Some(Err(err)) = clip_outcome {
                 tracing::warn!(error = %err, "rejected remote clipboard payload");
                 session
                     .send_control(&ControlMessage::ErrorNotice {
@@ -1052,8 +1227,13 @@ async fn handle_file_control(
 ) {
     match fc {
         FileControlMessage::ListDir { path } => {
-            match list_directory_safe(&config.browse_root, path.as_deref()) {
-                Ok((resolved_path, entries)) => {
+            let browse_root = config.browse_root.clone();
+            let listed = tokio::task::spawn_blocking(move || {
+                list_directory_safe(&browse_root, path.as_deref())
+            })
+            .await;
+            match listed {
+                Ok(Ok((resolved_path, entries))) => {
                     session
                         .send_control(&ControlMessage::FileControl(
                             FileControlMessage::DirEntries {
@@ -1063,11 +1243,19 @@ async fn handle_file_control(
                         ))
                         .await;
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     session
                         .send_control(&ControlMessage::ErrorNotice {
                             code: "list_dir_rejected".to_owned(),
                             message: err.to_string(),
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    session
+                        .send_control(&ControlMessage::ErrorNotice {
+                            code: "list_dir_failed".to_owned(),
+                            message: format!("list_dir task failed: {err}"),
                         })
                         .await;
                 }
@@ -1079,7 +1267,7 @@ async fn handle_file_control(
             total_bytes,
             sha256_hex,
         } => {
-            if session.incoming_transfers.lock().await.contains_key(&transfer_id) {
+            if !session.reserve_incoming_transfer(transfer_id).await {
                 session
                     .send_control(&ControlMessage::FileControl(
                         FileControlMessage::TransferError {
@@ -1090,26 +1278,72 @@ async fn handle_file_control(
                     .await;
                 return;
             }
-            match IncomingFileTransfer::start(
-                &config.receive_dir,
-                transfer_id,
-                &filename,
-                total_bytes,
-                sha256_hex,
-            ) {
-                Ok(transfer) => {
-                    session
-                        .incoming_transfers
-                        .lock()
-                        .await
-                        .insert(transfer_id, transfer);
+
+            let receive_dir = config.receive_dir.clone();
+            let started = tokio::task::spawn_blocking(move || {
+                IncomingFileTransfer::start(
+                    &receive_dir,
+                    transfer_id,
+                    &filename,
+                    total_bytes,
+                    sha256_hex,
+                )
+            })
+            .await;
+
+            match started {
+                Ok(Ok(transfer)) => {
+                    let cancel_transfer = {
+                        let mut map = session.incoming_transfers.lock().await;
+                        if session.closed.load(Ordering::Acquire) {
+                            if matches!(map.get(&transfer_id), Some(IncomingTransferSlot::Pending))
+                            {
+                                map.remove(&transfer_id);
+                            }
+                            Some(transfer)
+                        } else if let Some(slot) = map.get_mut(&transfer_id) {
+                            if matches!(slot, IncomingTransferSlot::Pending) {
+                                *slot = IncomingTransferSlot::Active(Arc::new(Mutex::new(Some(
+                                    transfer,
+                                ))));
+                                None
+                            } else {
+                                Some(transfer)
+                            }
+                        } else {
+                            Some(transfer)
+                        }
+                    };
+                    if let Some(transfer) = cancel_transfer {
+                        cancel_incoming_blocking(transfer, "cancelled_during_start").await;
+                    }
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
+                    let mut map = session.incoming_transfers.lock().await;
+                    if matches!(map.get(&transfer_id), Some(IncomingTransferSlot::Pending)) {
+                        map.remove(&transfer_id);
+                    }
+                    drop(map);
                     session
                         .send_control(&ControlMessage::FileControl(
                             FileControlMessage::TransferError {
                                 transfer_id,
                                 reason: err.to_string(),
+                            },
+                        ))
+                        .await;
+                }
+                Err(err) => {
+                    let mut map = session.incoming_transfers.lock().await;
+                    if matches!(map.get(&transfer_id), Some(IncomingTransferSlot::Pending)) {
+                        map.remove(&transfer_id);
+                    }
+                    drop(map);
+                    session
+                        .send_control(&ControlMessage::FileControl(
+                            FileControlMessage::TransferError {
+                                transfer_id,
+                                reason: format!("upload start task failed: {err}"),
                             },
                         ))
                         .await;
@@ -1128,7 +1362,12 @@ async fn handle_file_control(
                 .lock()
                 .await
                 .get(&transfer_id)
-                .map(|h| (Arc::clone(&h.transfer), Arc::clone(&h.credit_notify)));
+                .and_then(|slot| match slot {
+                    OutgoingTransferSlot::Active(h) => {
+                        Some((Arc::clone(&h.transfer), Arc::clone(&h.credit_notify)))
+                    }
+                    OutgoingTransferSlot::Pending { .. } => None,
+                });
             if let Some((transfer_arc, notify)) = handle_opt {
                 if let Some(transfer) = transfer_arc.lock().await.as_mut() {
                     transfer.add_credits(credits);
@@ -1137,15 +1376,28 @@ async fn handle_file_control(
             }
         }
         FileControlMessage::TransferCancel { transfer_id } => {
-            if let Some(incoming) = session.incoming_transfers.lock().await.remove(&transfer_id) {
-                if let Err(err) = incoming.cancel() {
-                    tracing::warn!(transfer_id, error = %err, "failed to cancel upload");
+            if let Some(IncomingTransferSlot::Active(arc)) =
+                session.incoming_transfers.lock().await.remove(&transfer_id)
+            {
+                let mut guard = arc.lock_owned().await;
+                if let Some(incoming) = guard.take() {
+                    drop(guard);
+                    cancel_incoming_blocking(incoming, "transfer_cancel").await;
                 }
             }
-            if let Some(outgoing) = session.outgoing_transfers.lock().await.remove(&transfer_id) {
-                outgoing.cancelled.store(true, Ordering::Release);
-                outgoing.credit_notify.notify_one();
-                let _ = outgoing.transfer.lock().await.take();
+            if let Some(entry) = session.outgoing_transfers.lock().await.remove(&transfer_id) {
+                match entry {
+                    OutgoingTransferSlot::Pending { cancelled } => {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    OutgoingTransferSlot::Active(outgoing) => {
+                        outgoing.cancelled.store(true, Ordering::Release);
+                        outgoing.credit_notify.notify_one();
+                        if let Some(transfer) = outgoing.transfer.lock().await.take() {
+                            drop_outgoing_blocking(transfer).await;
+                        }
+                    }
+                }
             }
         }
         FileControlMessage::DirEntries { .. }
@@ -1161,7 +1413,7 @@ async fn start_outgoing_download(
     session: Arc<SessionRuntime>,
     config: Arc<RtcSessionConfig>,
 ) {
-    if session.outgoing_transfers.lock().await.contains_key(&transfer_id) {
+    let Some(cancelled) = session.reserve_outgoing_transfer(transfer_id).await else {
         session
             .send_control(&ControlMessage::FileControl(
                 FileControlMessage::TransferError {
@@ -1171,37 +1423,35 @@ async fn start_outgoing_download(
             ))
             .await;
         return;
-    }
-
-    let resolved = match resolve_download_path(&config.browse_root, &requested_path) {
-        Ok(path) => path,
-        Err(err) => {
-            session
-                .send_control(&ControlMessage::FileControl(
-                    FileControlMessage::TransferError {
-                        transfer_id,
-                        reason: err.to_string(),
-                    },
-                ))
-                .await;
-            return;
-        }
     };
 
-    let filename = resolved
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".to_owned());
-
-    let path_for_open = resolved;
+    let browse_root = config.browse_root.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        OutgoingFileTransfer::open(&path_for_open, transfer_id, DEFAULT_DOWNLOAD_INITIAL_CREDITS)
+        let resolved = resolve_download_path(&browse_root, &requested_path)?;
+        let filename = resolved
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_owned());
+        let transfer = OutgoingFileTransfer::open(
+            &resolved,
+            transfer_id,
+            DEFAULT_DOWNLOAD_INITIAL_CREDITS,
+        )?;
+        Ok::<_, CoreError>((filename, transfer))
     })
     .await;
 
-    let transfer = match opened {
-        Ok(Ok(t)) => t,
+    let (filename, transfer) = match opened {
+        Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
+            let mut map = session.outgoing_transfers.lock().await;
+            if matches!(
+                map.get(&transfer_id),
+                Some(OutgoingTransferSlot::Pending { .. })
+            ) {
+                map.remove(&transfer_id);
+            }
+            drop(map);
             session
                 .send_control(&ControlMessage::FileControl(
                     FileControlMessage::TransferError {
@@ -1213,6 +1463,14 @@ async fn start_outgoing_download(
             return;
         }
         Err(err) => {
+            let mut map = session.outgoing_transfers.lock().await;
+            if matches!(
+                map.get(&transfer_id),
+                Some(OutgoingTransferSlot::Pending { .. })
+            ) {
+                map.remove(&transfer_id);
+            }
+            drop(map);
             session
                 .send_control(&ControlMessage::FileControl(
                     FileControlMessage::TransferError {
@@ -1230,15 +1488,38 @@ async fn start_outgoing_download(
 
     let transfer_arc = Arc::new(Mutex::new(Some(transfer)));
     let credit_notify = Arc::new(Notify::new());
-    let cancelled = Arc::new(AtomicBool::new(false));
-    session.outgoing_transfers.lock().await.insert(
-        transfer_id,
-        OutgoingTransferHandle {
-            transfer: Arc::clone(&transfer_arc),
-            credit_notify: Arc::clone(&credit_notify),
-            cancelled: Arc::clone(&cancelled),
-        },
-    );
+    let installed = {
+        let mut map = session.outgoing_transfers.lock().await;
+        if session.closed.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+            if matches!(
+                map.get(&transfer_id),
+                Some(OutgoingTransferSlot::Pending { .. })
+            ) {
+                map.remove(&transfer_id);
+            }
+            false
+        } else if let Some(slot) = map.get_mut(&transfer_id) {
+            if matches!(slot, OutgoingTransferSlot::Pending { .. }) {
+                *slot = OutgoingTransferSlot::Active(OutgoingTransferHandle {
+                    transfer: Arc::clone(&transfer_arc),
+                    credit_notify: Arc::clone(&credit_notify),
+                    cancelled: Arc::clone(&cancelled),
+                });
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+
+    if !installed {
+        if let Some(t) = transfer_arc.lock().await.take() {
+            drop_outgoing_blocking(t).await;
+        }
+        return;
+    }
 
     session
         .send_control(&ControlMessage::FileControl(
@@ -1264,7 +1545,9 @@ async fn start_outgoing_download(
         .await;
 
         let _ = session.outgoing_transfers.lock().await.remove(&transfer_id);
-        let _ = transfer_arc.lock().await.take();
+        if let Some(t) = transfer_arc.lock().await.take() {
+            drop_outgoing_blocking(t).await;
+        }
 
         if let Err(reason) = result {
             if !cancelled.load(Ordering::Acquire) && !*shutdown_rx.borrow() {
@@ -1303,16 +1586,19 @@ async fn pump_outgoing_download(
             return Ok(());
         }
 
-        let chunk_outcome = {
-            let mut guard = transfer_arc.lock().await;
+        let guard = Arc::clone(transfer_arc).lock_owned().await;
+        let chunk_outcome = tokio::task::spawn_blocking(move || {
+            let mut guard = guard;
             let Some(transfer) = guard.as_mut() else {
-                return Ok(());
+                return Ok(None);
             };
             if transfer.is_done() {
-                return Ok(());
+                return Ok(None);
             }
             transfer.next_chunk()
-        };
+        })
+        .await
+        .map_err(|err| format!("download read task failed: {err}"))?;
 
         match chunk_outcome {
             Ok(Some(frame)) => {
@@ -1326,6 +1612,16 @@ async fn pump_outgoing_download(
                 }
             }
             Ok(None) => {
+                let done_or_missing = {
+                    let guard = transfer_arc.lock().await;
+                    match guard.as_ref() {
+                        Some(transfer) => transfer.is_done(),
+                        None => true,
+                    }
+                };
+                if done_or_missing {
+                    return Ok(());
+                }
                 tokio::select! {
                     _ = credit_notify.notified() => {}
                     _ = shutdown_rx.changed() => {
@@ -1365,6 +1661,10 @@ async fn wait_for_file_backpressure(
 }
 
 async fn handle_file_chunk_message(data: &[u8], session: &SessionRuntime) {
+    if session.closed.load(Ordering::Acquire) {
+        return;
+    }
+
     let frame = match FileChunkFrame::decode(data) {
         Ok(frame) => frame,
         Err(err) => {
@@ -1376,17 +1676,59 @@ async fn handle_file_chunk_message(data: &[u8], session: &SessionRuntime) {
     let transfer_id = frame.transfer_id;
     let is_last = (frame.flags & FILE_FLAG_LAST_CHUNK) != 0;
 
-    let write_res = {
-        let mut map = session.incoming_transfers.lock().await;
-        let Some(transfer) = map.get_mut(&transfer_id) else {
+    let transfer_arc = {
+        let map = session.incoming_transfers.lock().await;
+        match map.get(&transfer_id) {
+            Some(IncomingTransferSlot::Active(arc)) => Arc::clone(arc),
+            _ => return,
+        }
+    };
+
+    let guard = transfer_arc.lock_owned().await;
+    let seq = frame.seq;
+    let payload = frame.payload;
+    let write_task = tokio::task::spawn_blocking(move || {
+        let mut guard = guard;
+        let outcome = guard
+            .as_mut()
+            .map(|transfer| transfer.write_chunk(seq, &payload));
+        (guard, outcome)
+    })
+    .await;
+
+    let (mut guard, write_opt) = match write_task {
+        Ok(pair) => pair,
+        Err(err) => {
+            let removed = session.incoming_transfers.lock().await.remove(&transfer_id);
+            if let Some(IncomingTransferSlot::Active(arc)) = removed {
+                let mut g = arc.lock_owned().await;
+                if let Some(transfer) = g.take() {
+                    drop(g);
+                    cancel_incoming_blocking(transfer, "write_join_error").await;
+                }
+            }
+            session
+                .send_control(&ControlMessage::FileControl(
+                    FileControlMessage::TransferError {
+                        transfer_id,
+                        reason: format!("upload write task failed: {err}"),
+                    },
+                ))
+                .await;
             return;
-        };
-        transfer.write_chunk(frame.seq, &frame.payload)
+        }
+    };
+
+    let Some(write_res) = write_opt else {
+        return;
     };
 
     if let Err(err) = write_res {
-        // Removing drops IncomingFileTransfer, deleting the `.part` file.
         let _ = session.incoming_transfers.lock().await.remove(&transfer_id);
+        if let Some(transfer) = guard.take() {
+            drop(guard);
+            cancel_incoming_blocking(transfer, "write_error").await;
+        }
         session
             .send_control(&ControlMessage::FileControl(
                 FileControlMessage::TransferError {
@@ -1399,15 +1741,31 @@ async fn handle_file_chunk_message(data: &[u8], session: &SessionRuntime) {
     }
 
     if is_last {
-        let finished = session.incoming_transfers.lock().await.remove(&transfer_id);
-        let Some(transfer) = finished else {
+        let removed = session.incoming_transfers.lock().await.remove(&transfer_id);
+        let Some(transfer) = guard.take() else {
             return;
         };
-        match transfer.finish() {
-            Ok(_) => {
+        drop(guard);
+        if removed.is_none() {
+            cancel_incoming_blocking(transfer, "cancelled_before_finish").await;
+            return;
+        }
+        let finish_res = tokio::task::spawn_blocking(move || transfer.finish()).await;
+        match finish_res {
+            Ok(Ok(_)) => {
                 session
                     .send_control(&ControlMessage::FileControl(
                         FileControlMessage::TransferComplete { transfer_id },
+                    ))
+                    .await;
+            }
+            Ok(Err(err)) => {
+                session
+                    .send_control(&ControlMessage::FileControl(
+                        FileControlMessage::TransferError {
+                            transfer_id,
+                            reason: err.to_string(),
+                        },
                     ))
                     .await;
             }
@@ -1416,7 +1774,7 @@ async fn handle_file_chunk_message(data: &[u8], session: &SessionRuntime) {
                     .send_control(&ControlMessage::FileControl(
                         FileControlMessage::TransferError {
                             transfer_id,
-                            reason: err.to_string(),
+                            reason: format!("upload finish task failed: {err}"),
                         },
                     ))
                     .await;
@@ -1712,4 +2070,310 @@ fn current_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::SyntheticCaptureSource;
+    use crate::encoder::PassthroughTestEncoder;
+    use jhdesk_core::protocol::{ClipboardMessage, KeyCode};
+
+    struct RecordingInputSink {
+        events: Vec<InputEvent>,
+        displays: Vec<DisplayInfo>,
+    }
+
+    impl InputSink for RecordingInputSink {
+        fn apply(&mut self, event: &InputEvent) -> Result<(), HostError> {
+            self.events.push(*event);
+            Ok(())
+        }
+
+        fn set_active_display(&mut self, display: DisplayInfo) {
+            self.displays.push(display);
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingClipboard {
+        writes: Vec<String>,
+    }
+
+    impl ClipboardBackend for RecordingClipboard {
+        fn get_text(&mut self) -> Result<Option<String>, HostError> {
+            Ok(self.writes.last().cloned())
+        }
+
+        fn set_text(&mut self, text: &str) -> Result<(), HostError> {
+            self.writes.push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    type UnitResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    type UnitDeps = RtcHostDeps<
+        SyntheticCaptureSource,
+        PassthroughTestEncoder,
+        RecordingInputSink,
+        RecordingClipboard,
+        NoopPowerHook,
+    >;
+
+    fn make_unit_displays() -> Vec<DisplayInfo> {
+        vec![
+            DisplayInfo {
+                id: 1,
+                name: "Primary".to_owned(),
+                width: 640,
+                height: 360,
+                origin_x: 0,
+                origin_y: 0,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            DisplayInfo {
+                id: 2,
+                name: "Secondary".to_owned(),
+                width: 1280,
+                height: 720,
+                origin_x: 640,
+                origin_y: 0,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ]
+    }
+
+    fn make_unit_env(
+        temp_prefix: &str,
+    ) -> Result<(PathBuf, Arc<RtcSessionConfig>, Arc<UnitDeps>), HostError> {
+        let dir = std::env::temp_dir().join(format!(
+            "jhdesk-rtc-unit-{temp_prefix}-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let receive_dir = dir.join("recv");
+        let browse_root = dir.join("browse");
+        fs::create_dir_all(&receive_dir).map_err(|err| HostError::Io(err.to_string()))?;
+        fs::create_dir_all(&browse_root).map_err(|err| HostError::Io(err.to_string()))?;
+
+        let capture = SyntheticCaptureSource::new(make_unit_displays(), 1)?;
+        let config = Arc::new(RtcSessionConfig {
+            host_name: "unit-host".to_owned(),
+            receive_dir,
+            browse_root,
+            preferred_codec: VideoCodec::H264,
+            include_loopback: true,
+            ice_servers: Vec::new(),
+        });
+        let deps = Arc::new(RtcHostDeps {
+            capture: Arc::new(Mutex::new(capture)),
+            encoder: Arc::new(Mutex::new(PassthroughTestEncoder::new())),
+            input: Arc::new(Mutex::new(GuardedInputDispatcher::new(RecordingInputSink {
+                events: Vec::new(),
+                displays: Vec::new(),
+            }))),
+            clipboard: Arc::new(Mutex::new(ClipboardSync::new(RecordingClipboard::default()))),
+            power: Arc::new(Mutex::new(NoopPowerHook)),
+        });
+        Ok((dir, config, deps))
+    }
+
+    async fn make_dummy_session(
+        config: &RtcSessionConfig,
+        session_id: u64,
+        device_id: &str,
+    ) -> Result<Arc<SessionRuntime>, HostError> {
+        let pc = build_peer_connection(config).await?;
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        Ok(Arc::new(SessionRuntime {
+            session_id,
+            device_id: device_id.to_owned(),
+            pc,
+            negotiated_codec: VideoCodec::H264,
+            closed: AtomicBool::new(false),
+            shutdown_tx,
+            control_dc: Mutex::new(None),
+            files_dc: Mutex::new(None),
+            files_low_notify: Arc::new(Notify::new()),
+            incoming_transfers: Mutex::new(BTreeMap::new()),
+            outgoing_transfers: Mutex::new(BTreeMap::new()),
+            quality: Mutex::new(AdaptiveQualityController::new()),
+        }))
+    }
+
+    #[tokio::test]
+    async fn handle_offer_error_closes_pc_without_touching_active_session() -> UnitResult {
+        let (dir, config, deps) = make_unit_env("offer-err")?;
+        let manager = RtcSessionManager::new((*config).clone(), {
+            RtcHostDeps {
+                capture: Arc::clone(&deps.capture),
+                encoder: Arc::clone(&deps.encoder),
+                input: Arc::clone(&deps.input),
+                clipboard: Arc::clone(&deps.clipboard),
+                power: Arc::clone(&deps.power),
+            }
+        });
+
+        let active = make_dummy_session(&config, 1, "existing-dev").await?;
+        *manager.active_session.lock().await = Some(Arc::clone(&active));
+
+        let (ice_tx, _ice_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Valid non-empty SDP string that passes `RTCSessionDescription::offer` but fails
+        // `set_remote_description` after peer connection callbacks are registered.
+        let err = manager
+            .handle_offer_inner("bad-dev".to_owned(), "invalid-sdp".to_owned(), ice_tx)
+            .await;
+        assert!(matches!(err, Err(HostError::Signaling(_))));
+
+        // Active session remains intact and unclosed.
+        let current = manager.active_session.lock().await.clone();
+        assert_eq!(current.as_ref().map(|s| s.session_id), Some(1));
+        assert!(!active.closed.load(Ordering::Acquire));
+
+        let _ = active.pc.close().await;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fencing_ignores_input_select_display_and_clipboard_from_superseded_session(
+    ) -> UnitResult {
+        let (dir, config, deps) = make_unit_env("fence")?;
+        let session_old = make_dummy_session(&config, 1, "dev-old").await?;
+        let session_new = make_dummy_session(&config, 2, "dev-new").await?;
+        let active_slot = Arc::new(Mutex::new(Some(Arc::clone(&session_new))));
+
+        // `session_old.closed` is intentionally still false to simulate a superseded session
+        // whose callbacks fire before teardown finishes.
+        let key_press = InputEvent::Key {
+            code: KeyCode::KeyA,
+            pressed: true,
+        };
+        session_old
+            .dispatch_input_if_active(&key_press, &deps.input, &active_slot)
+            .await;
+
+        handle_control_message(
+            ControlMessage::SelectDisplay { display_id: 2 },
+            Arc::clone(&session_old),
+            Arc::clone(&deps),
+            Arc::clone(&config),
+            Arc::clone(&active_slot),
+        )
+        .await;
+
+        use sha2::{Digest, Sha256};
+        let clip_text = "stale-clipboard";
+        let clip_msg = ClipboardMessage {
+            text: clip_text.to_owned(),
+            sha256_hex: hex::encode(Sha256::digest(clip_text.as_bytes())),
+        };
+        handle_control_message(
+            ControlMessage::Clipboard(clip_msg.clone()),
+            Arc::clone(&session_old),
+            Arc::clone(&deps),
+            Arc::clone(&config),
+            Arc::clone(&active_slot),
+        )
+        .await;
+
+        assert!(deps.input.lock().await.sink_mut().events.is_empty());
+        assert!(deps.input.lock().await.sink_mut().displays.is_empty());
+        assert_eq!(deps.capture.lock().await.active_display_id(), Some(1));
+        assert!(deps.clipboard.lock().await.backend_mut().writes.is_empty());
+
+        // Active session `session_new` succeeds for all three handlers.
+        session_new
+            .dispatch_input_if_active(&key_press, &deps.input, &active_slot)
+            .await;
+        handle_control_message(
+            ControlMessage::SelectDisplay { display_id: 2 },
+            Arc::clone(&session_new),
+            Arc::clone(&deps),
+            Arc::clone(&config),
+            Arc::clone(&active_slot),
+        )
+        .await;
+        handle_control_message(
+            ControlMessage::Clipboard(clip_msg),
+            Arc::clone(&session_new),
+            Arc::clone(&deps),
+            Arc::clone(&config),
+            Arc::clone(&active_slot),
+        )
+        .await;
+
+        assert_eq!(deps.input.lock().await.sink_mut().events, vec![key_press]);
+        assert_eq!(deps.capture.lock().await.active_display_id(), Some(2));
+        assert_eq!(
+            deps.clipboard.lock().await.backend_mut().writes,
+            vec![clip_text.to_owned()]
+        );
+
+        let _ = session_old.pc.close().await;
+        let _ = session_new.pc.close().await;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_upload_and_download_transfer_ids_are_reserved_atomically() -> UnitResult {
+        let (dir, config, _deps) = make_unit_env("dup-tid")?;
+        let session = make_dummy_session(&config, 1, "dev-dup").await?;
+
+        let sample_file = config.browse_root.join("sample.txt");
+        fs::write(&sample_file, b"hello world")?;
+
+        use sha2::{Digest, Sha256};
+        let upload_sha = hex::encode(Sha256::digest(b"abc"));
+        let fc1 = FileControlMessage::UploadStart {
+            transfer_id: 99,
+            filename: "dup-a.bin".to_owned(),
+            total_bytes: 3,
+            sha256_hex: upload_sha.clone(),
+        };
+        let fc2 = FileControlMessage::UploadStart {
+            transfer_id: 99,
+            filename: "dup-b.bin".to_owned(),
+            total_bytes: 3,
+            sha256_hex: upload_sha,
+        };
+        tokio::join!(
+            handle_file_control(fc1, Arc::clone(&session), Arc::clone(&config)),
+            handle_file_control(fc2, Arc::clone(&session), Arc::clone(&config)),
+        );
+
+        let part_count = fs::read_dir(&config.receive_dir)?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .count();
+        assert_eq!(part_count, 1, "expected exactly one .part file for duplicate UploadStart");
+        assert_eq!(session.incoming_transfers.lock().await.len(), 1);
+
+        let (dl_a, dl_b) = tokio::join!(
+            session.reserve_outgoing_transfer(100),
+            session.reserve_outgoing_transfer(100),
+        );
+        let reserved_count = usize::from(dl_a.is_some()) + usize::from(dl_b.is_some());
+        assert_eq!(reserved_count, 1, "expected atomic reservation for DownloadRequest");
+
+        // Clean up the pending upload's .part file via TransferCancel.
+        handle_file_control(
+            FileControlMessage::TransferCancel { transfer_id: 99 },
+            Arc::clone(&session),
+            Arc::clone(&config),
+        )
+        .await;
+        let remaining_parts = fs::read_dir(&config.receive_dir)?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .count();
+        assert_eq!(remaining_parts, 0);
+
+        let _ = session.pc.close().await;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

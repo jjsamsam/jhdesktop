@@ -1048,3 +1048,57 @@ async fn https_server_serves_health_over_rustls() -> Result<(), Box<dyn std::err
     server_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn bind_tcp_listener_reports_occupied_port_error_and_serves_with_listener(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use jhdesk_host::server::{bind_tcp_listener, run_https_server_with_listener};
+
+    let dir = TestDir::new("bind-listener")?;
+    let identity = TailscaleIdentity {
+        fqdn: None,
+        ipv4: None,
+    };
+    let tls = load_or_provision_tls(&identity, dir.path())?;
+    let state = make_state(dir.path(), Arc::new(MockSignalHandler::default()))?;
+
+    let listener = bind_tcp_listener("127.0.0.1:0".parse()?)?;
+    let addr = listener.local_addr()?;
+
+    let dup_err = bind_tcp_listener(addr).err();
+    assert!(
+        matches!(dup_err, Some(HostError::Server(_))),
+        "expected bind failure on occupied port, got {dup_err:?}"
+    );
+
+    let tls_for_server = tls.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = run_https_server_with_listener(listener, &tls_for_server, state).await;
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(&tls.cert_pem)?)?;
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+
+    let tcp = TcpStream::connect(addr).await?;
+    let mut tls_stream = connector
+        .connect(ServerName::try_from("localhost")?, tcp)
+        .await?;
+    tls_stream
+        .write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut raw_response = Vec::new();
+    tls_stream.read_to_end(&mut raw_response).await?;
+    let text = String::from_utf8(raw_response)?;
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(text.contains("\"status\":\"ok\""));
+
+    server_task.abort();
+    Ok(())
+}

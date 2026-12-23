@@ -548,8 +548,14 @@ fn videotoolbox_hevc_encodes_synthetic_bgra_with_parameter_sets() -> TestResult 
 fn latest_frame_slot_drops_stale_frames_and_rejects_after_close() -> TestResult {
     let slot = LatestFrameSlot::new();
     assert!(slot.is_open());
+    // Idle by default: skips pushes so Retina frames are never copied without a consumer.
+    assert!(!slot.is_consuming());
+    assert!(!slot.publish(synthetic_bgra_frame(8, 8, 500, 0)));
     assert_eq!(slot.take_latest()?, None);
 
+    // Once active consumer attaches, latest-only handoff drops stale frames.
+    slot.set_consuming(true);
+    assert!(slot.is_consuming());
     let f1 = synthetic_bgra_frame(8, 8, 1_000, 1);
     let f2 = synthetic_bgra_frame(8, 8, 2_000, 2);
     let f3 = synthetic_bgra_frame(8, 8, 3_000, 3);
@@ -561,11 +567,36 @@ fn latest_frame_slot_drops_stale_frames_and_rejects_after_close() -> TestResult 
     assert_eq!(slot.take_latest()?, Some(f3));
     assert_eq!(slot.take_latest()?, None);
 
-    // Once closed, is_open() turns false so callbacks skip copying, and publish is rejected.
+    // Going idle clears any unread buffered frame and rejects subsequent pushes.
+    assert!(slot.publish(synthetic_bgra_frame(8, 8, 3_500, 9)));
+    slot.set_consuming(false);
+    assert!(!slot.is_consuming());
+    assert_eq!(slot.take_latest()?, None);
+    assert!(!slot.publish(synthetic_bgra_frame(8, 8, 3_750, 10)));
+
+    // Once closed, is_open() and is_consuming() turn false and take_latest errors.
     slot.close();
     assert!(!slot.is_open());
+    assert!(!slot.is_consuming());
     assert!(!slot.publish(synthetic_bgra_frame(8, 8, 4_000, 4)));
     assert!(matches!(slot.take_latest(), Err(HostError::Capture(_))));
+    Ok(())
+}
+
+#[test]
+fn synthetic_capture_source_streaming_toggle_gates_next_frame() -> TestResult {
+    let primary = make_display(1, 64, 48, true);
+    let mut source = SyntheticCaptureSource::new(vec![primary], 1)?;
+    assert!(source.is_streaming());
+    assert!(source.next_frame()?.is_some());
+
+    source.set_streaming(false)?;
+    assert!(!source.is_streaming());
+    assert_eq!(source.next_frame()?, None);
+
+    source.set_streaming(true)?;
+    assert!(source.is_streaming());
+    assert!(source.next_frame()?.is_some());
     Ok(())
 }
 

@@ -128,17 +128,31 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .with_state(state)
 }
 
-pub async fn run_https_server(
-    addr: SocketAddr,
+pub fn bind_tcp_listener(addr: SocketAddr) -> Result<std::net::TcpListener, HostError> {
+    std::net::TcpListener::bind(addr)
+        .map_err(|err| HostError::Server(format!("failed to bind {addr}: {err}")))
+}
+
+pub async fn run_https_server_with_listener(
+    listener: std::net::TcpListener,
     tls: &TlsMaterial,
     state: Arc<ServerState>,
 ) -> Result<(), HostError> {
     let rustls_config = build_rustls_server_config(tls)?;
     let router = build_router(state);
-    axum_server::bind_rustls(addr, rustls_config)
+    axum_server::from_tcp_rustls(listener, rustls_config)
         .serve(router.into_make_service())
         .await
         .map_err(|err| HostError::Server(err.to_string()))
+}
+
+pub async fn run_https_server(
+    addr: SocketAddr,
+    tls: &TlsMaterial,
+    state: Arc<ServerState>,
+) -> Result<(), HostError> {
+    let listener = bind_tcp_listener(addr)?;
+    run_https_server_with_listener(listener, tls, state).await
 }
 
 pub fn content_type_for_path(path: &str) -> &'static str {
