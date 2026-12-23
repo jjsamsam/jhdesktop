@@ -7,7 +7,7 @@ pub const MAX_FILE_CHUNK_BYTES: usize = 65_536;
 pub const FILE_FRAME_HEADER_LEN: usize = 24;
 pub const FILE_FRAME_MAGIC: [u8; 3] = *b"JHF";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum KeyCode {
     KeyA,
     KeyB,
@@ -96,7 +96,7 @@ pub enum KeyCode {
     Hanja,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum MouseButton {
     Left,
     Right,
