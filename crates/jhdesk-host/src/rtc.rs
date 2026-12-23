@@ -175,8 +175,23 @@ impl SessionRuntime {
     async fn release_input<S: InputSink + 'static>(
         &self,
         input: &Arc<Mutex<GuardedInputDispatcher<S>>>,
+        active_slot: &Mutex<Option<Arc<SessionRuntime>>>,
     ) {
-        input.lock().await.on_session_closed();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        // Hold `active_slot` across ownership check and input release so a replacement
+        // session cannot swap in and have its held keys cleared by the old session.
+        let slot = active_slot.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let is_active = slot
+            .as_ref()
+            .is_some_and(|current| current.session_id == self.session_id);
+        if is_active {
+            input.lock().await.on_session_closed();
+        }
     }
 
     async fn close_and_cleanup<C, E, S, B, P>(
@@ -195,7 +210,20 @@ impl SessionRuntime {
         }
 
         let _ = self.shutdown_tx.send(true);
-        deps.input.lock().await.on_session_closed();
+
+        // Verify ownership and release shared input/power while holding `active_slot`
+        // so a stale session teardown can never clear a replacement session's state.
+        {
+            let mut slot = active_slot.lock().await;
+            let was_active = slot
+                .as_ref()
+                .is_some_and(|current| current.session_id == self.session_id);
+            if was_active {
+                deps.input.lock().await.on_session_closed();
+                deps.power.lock().await.on_session_closed();
+                *slot = None;
+            }
+        }
 
         let incoming: Vec<IncomingFileTransfer> = {
             let mut map = self.incoming_transfers.lock().await;
@@ -213,19 +241,8 @@ impl SessionRuntime {
         };
         for handle in outgoing {
             handle.cancelled.store(true, Ordering::Release);
-            handle.credit_notify.notify_waiters();
+            handle.credit_notify.notify_one();
             let _ = handle.transfer.lock().await.take();
-        }
-
-        deps.power.lock().await.on_session_closed();
-
-        {
-            let mut slot = active_slot.lock().await;
-            if let Some(current) = slot.as_ref() {
-                if current.session_id == self.session_id {
-                    *slot = None;
-                }
-            }
         }
 
         if let Err(err) = self.pc.close().await {
@@ -278,6 +295,15 @@ where
             }
         };
 
+        if let Some(display) = outcome
+            .displays
+            .iter()
+            .find(|d| d.id == outcome.active_display_id)
+            .cloned()
+        {
+            self.deps.input.lock().await.set_active_display(display);
+        }
+
         let active = self.active_session.lock().await.clone();
         if let Some(session) = active {
             if outcome.needs_keyframe {
@@ -293,7 +319,7 @@ where
     }
 
     pub async fn close_active_session(&self) {
-        let existing = self.active_session.lock().await.take();
+        let existing = self.active_session.lock().await.clone();
         if let Some(session) = existing {
             session
                 .close_and_cleanup(&self.deps, &self.active_session)
@@ -367,7 +393,7 @@ where
                 Box::pin(async move {
                     match state {
                         RTCPeerConnectionState::Disconnected => {
-                            s.release_input(&deps.input).await;
+                            s.release_input(&deps.input, &slot).await;
                         }
                         RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
                             s.close_and_cleanup(&deps, &slot).await;
@@ -388,7 +414,7 @@ where
                 Box::pin(async move {
                     match state {
                         RTCIceConnectionState::Disconnected => {
-                            s.release_input(&deps.input).await;
+                            s.release_input(&deps.input, &slot).await;
                         }
                         RTCIceConnectionState::Failed | RTCIceConnectionState::Closed => {
                             s.close_and_cleanup(&deps, &slot).await;
@@ -452,19 +478,24 @@ where
             .await
             .map_err(|err| HostError::Signaling(format!("set_local_description failed: {err}")))?;
 
-        // Replace any previous active session cleanly before marking the new one live.
-        let previous = {
+        // Tear down any existing active session before installing the new one, and connect
+        // power while holding `active_session` so teardown/connect ordering stays atomic.
+        loop {
+            let previous = self.active_session.lock().await.clone();
+            if let Some(old_session) = previous {
+                old_session
+                    .close_and_cleanup(&self.deps, &self.active_session)
+                    .await;
+                continue;
+            }
             let mut slot = self.active_session.lock().await;
-            slot.replace(Arc::clone(&session))
-        };
-        if let Some(old_session) = previous {
-            old_session
-                .close_and_cleanup(&self.deps, &self.active_session)
-                .await;
-        }
-
-        if let Err(err) = self.deps.power.lock().await.on_session_connected() {
-            tracing::warn!(error = %err, "power hook failed on session connect");
+            if slot.is_none() {
+                *slot = Some(Arc::clone(&session));
+                if let Err(err) = self.deps.power.lock().await.on_session_connected() {
+                    tracing::warn!(error = %err, "power hook failed on session connect");
+                }
+                break;
+            }
         }
 
         if let Some((track, sender)) = video_track_and_sender {
@@ -967,6 +998,9 @@ async fn handle_control_message<C, E, S, B, P>(
             };
             match res {
                 Ok(displays) => {
+                    if let Some(display) = displays.iter().find(|d| d.id == display_id).cloned() {
+                        deps.input.lock().await.set_active_display(display);
+                    }
                     session.quality.lock().await.request_keyframe();
                     session
                         .send_control(&ControlMessage::DisplayList {
@@ -1099,7 +1133,7 @@ async fn handle_file_control(
                 if let Some(transfer) = transfer_arc.lock().await.as_mut() {
                     transfer.add_credits(credits);
                 }
-                notify.notify_waiters();
+                notify.notify_one();
             }
         }
         FileControlMessage::TransferCancel { transfer_id } => {
@@ -1110,7 +1144,7 @@ async fn handle_file_control(
             }
             if let Some(outgoing) = session.outgoing_transfers.lock().await.remove(&transfer_id) {
                 outgoing.cancelled.store(true, Ordering::Release);
-                outgoing.credit_notify.notify_waiters();
+                outgoing.credit_notify.notify_one();
                 let _ = outgoing.transfer.lock().await.take();
             }
         }

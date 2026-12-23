@@ -311,6 +311,12 @@ mod macos_app {
                 }
             }
         }
+
+        fn set_active_display(&mut self, display: DisplayInfo) {
+            if let Self::MacOs(injector) = self {
+                injector.set_active_display(display);
+            }
+        }
     }
 
     enum HostClipboardBackend {

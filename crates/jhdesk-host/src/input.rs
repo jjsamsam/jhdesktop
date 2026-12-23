@@ -9,6 +9,7 @@ const MAX_SCROLL_DELTA: f32 = 10_000.0;
 
 pub trait InputSink: Send {
     fn apply(&mut self, event: &InputEvent) -> Result<(), HostError>;
+    fn set_active_display(&mut self, _display: DisplayInfo) {}
 }
 
 pub struct GuardedInputDispatcher<S: InputSink> {
@@ -34,6 +35,10 @@ impl<S: InputSink> GuardedInputDispatcher<S> {
 
     pub fn into_sink(self) -> S {
         self.sink
+    }
+
+    pub fn set_active_display(&mut self, display: DisplayInfo) {
+        self.sink.set_active_display(display);
     }
 
     pub fn dispatch(&mut self, event: &InputEvent) -> Result<(), HostError> {
@@ -440,6 +445,10 @@ mod macos_injector {
                     Ok(())
                 }
             }
+        }
+
+        fn set_active_display(&mut self, display: DisplayInfo) {
+            MacOsInputInjector::set_active_display(self, display);
         }
     }
 }

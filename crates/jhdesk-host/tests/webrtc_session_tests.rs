@@ -43,6 +43,7 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 struct MockInputSink {
     events: Vec<InputEvent>,
     event_tx: mpsc::UnboundedSender<InputEvent>,
+    display_tx: mpsc::UnboundedSender<DisplayInfo>,
 }
 
 impl InputSink for MockInputSink {
@@ -50,6 +51,10 @@ impl InputSink for MockInputSink {
         self.events.push(*event);
         let _ = self.event_tx.send(*event);
         Ok(())
+    }
+
+    fn set_active_display(&mut self, display: DisplayInfo) {
+        let _ = self.display_tx.send(display);
     }
 }
 
@@ -158,22 +163,38 @@ type TestManager = RtcSessionManager<
 
 struct TestHarness {
     manager: Arc<TestManager>,
+    capture: Arc<Mutex<SyntheticCaptureSource>>,
     input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    display_rx: mpsc::UnboundedReceiver<DisplayInfo>,
     clipboard: Arc<Mutex<ClipboardSync<MockClipboard>>>,
     power: Arc<Mutex<MockPowerHook>>,
 }
 
 fn build_manager(receive_dir: PathBuf, browse_root: PathBuf) -> Result<TestHarness, HostError> {
-    let capture = SyntheticCaptureSource::new(vec![sample_display()], 1)?;
+    build_manager_with_displays(receive_dir, browse_root, vec![sample_display()], 1)
+}
+
+fn build_manager_with_displays(
+    receive_dir: PathBuf,
+    browse_root: PathBuf,
+    displays: Vec<DisplayInfo>,
+    active_display_id: u32,
+) -> Result<TestHarness, HostError> {
+    let capture = Arc::new(Mutex::new(SyntheticCaptureSource::new(
+        displays,
+        active_display_id,
+    )?));
     let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
     let input_sink = MockInputSink {
         events: Vec::new(),
         event_tx: input_tx,
+        display_tx,
     };
     let clipboard = Arc::new(Mutex::new(ClipboardSync::new(MockClipboard::default())));
     let power = Arc::new(Mutex::new(MockPowerHook::default()));
     let deps = RtcHostDeps {
-        capture: Arc::new(Mutex::new(capture)),
+        capture: Arc::clone(&capture),
         encoder: Arc::new(Mutex::new(PassthroughTestEncoder::new())),
         input: Arc::new(Mutex::new(GuardedInputDispatcher::new(input_sink))),
         clipboard: Arc::clone(&clipboard),
@@ -190,7 +211,9 @@ fn build_manager(receive_dir: PathBuf, browse_root: PathBuf) -> Result<TestHarne
     let manager = Arc::new(RtcSessionManager::new(config, deps));
     Ok(TestHarness {
         manager,
+        capture,
         input_rx,
+        display_rx,
         clipboard,
         power,
     })
@@ -221,6 +244,7 @@ async fn webrtc_loopback_streams_control_input_clipboard_file_and_releases_stuck
         mut input_rx,
         clipboard,
         power,
+        ..
     } = build_manager(receive_dir.clone(), browse_root.clone())?;
 
     let client_pc = build_client_pc(true).await?;
@@ -610,6 +634,7 @@ async fn webrtc_loopback_streams_control_input_clipboard_file_and_releases_stuck
     Ok(())
 }
 
+
 #[tokio::test]
 async fn webrtc_disconnect_cancels_in_flight_upload_and_removes_part_file() -> TestResult {
     let root = temp_dir_path("part-cleanup");
@@ -753,6 +778,7 @@ async fn webrtc_disconnect_cancels_in_flight_upload_and_removes_part_file() -> T
     Ok(())
 }
 
+
 #[test]
 fn resolve_download_path_rejects_traversal_and_symlink_escapes() -> TestResult {
     let root = temp_dir_path("dl-path");
@@ -782,6 +808,383 @@ fn resolve_download_path_rejects_traversal_and_symlink_escapes() -> TestResult {
         assert!(resolve_download_path(&browse, "sym_dir/secret.txt").is_err());
     }
 
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+struct ConnectedClient {
+    pc: Arc<webrtc::peer_connection::RTCPeerConnection>,
+    input_dc: Arc<webrtc::data_channel::RTCDataChannel>,
+    control_dc: Arc<webrtc::data_channel::RTCDataChannel>,
+    control_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    file_rx: mpsc::UnboundedReceiver<FileChunkFrame>,
+    host_ice_task: tokio::task::JoinHandle<()>,
+    client_ice_task: tokio::task::JoinHandle<()>,
+}
+
+async fn connect_data_client(
+    manager: &Arc<TestManager>,
+    device_id: &str,
+) -> Result<ConnectedClient, Box<dyn std::error::Error + Send + Sync>> {
+    let pc = build_client_pc(false).await?;
+    let (host_ice_tx, mut host_ice_rx) = mpsc::unbounded_channel::<String>();
+    let (client_ice_tx, mut client_ice_rx) = mpsc::unbounded_channel::<String>();
+
+    pc.on_ice_candidate(Box::new(move |candidate: Option<RTCIceCandidate>| {
+        let tx = client_ice_tx.clone();
+        Box::pin(async move {
+            if let Some(c) = candidate {
+                if let Ok(init) = c.to_json() {
+                    if let Ok(json) = serde_json::to_string(&init) {
+                        let _ = tx.send(json);
+                    }
+                }
+            }
+        })
+    }));
+
+    let input_dc = pc.create_data_channel(INPUT_CHANNEL_LABEL, None).await?;
+    let control_dc = pc.create_data_channel(CONTROL_CHANNEL_LABEL, None).await?;
+    let files_dc = pc.create_data_channel(FILES_CHANNEL_LABEL, None).await?;
+
+    let (input_open_tx, input_open_rx) = tokio::sync::oneshot::channel::<()>();
+    let input_open_tx = Arc::new(Mutex::new(Some(input_open_tx)));
+    input_dc.on_open(Box::new(move || {
+        let tx = Arc::clone(&input_open_tx);
+        Box::pin(async move {
+            if let Some(sender) = tx.lock().await.take() {
+                let _ = sender.send(());
+            }
+        })
+    }));
+    let (ctrl_open_tx, ctrl_open_rx) = tokio::sync::oneshot::channel::<()>();
+    let ctrl_open_tx = Arc::new(Mutex::new(Some(ctrl_open_tx)));
+    control_dc.on_open(Box::new(move || {
+        let tx = Arc::clone(&ctrl_open_tx);
+        Box::pin(async move {
+            if let Some(sender) = tx.lock().await.take() {
+                let _ = sender.send(());
+            }
+        })
+    }));
+    let (files_open_tx, files_open_rx) = tokio::sync::oneshot::channel::<()>();
+    let files_open_tx = Arc::new(Mutex::new(Some(files_open_tx)));
+    files_dc.on_open(Box::new(move || {
+        let tx = Arc::clone(&files_open_tx);
+        Box::pin(async move {
+            if let Some(sender) = tx.lock().await.take() {
+                let _ = sender.send(());
+            }
+        })
+    }));
+
+    let (control_tx, control_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    control_dc.on_message(Box::new(move |msg: DataChannelMessage| {
+        let tx = control_tx.clone();
+        Box::pin(async move {
+            if msg.is_string {
+                if let Ok(text) = std::str::from_utf8(&msg.data) {
+                    if let Ok(parsed) = decode_control(text) {
+                        let _ = tx.send(parsed);
+                    }
+                }
+            }
+        })
+    }));
+
+    let (file_tx, file_rx) = mpsc::unbounded_channel::<FileChunkFrame>();
+    files_dc.on_message(Box::new(move |msg: DataChannelMessage| {
+        let tx = file_tx.clone();
+        Box::pin(async move {
+            if !msg.is_string {
+                if let Ok(frame) = FileChunkFrame::decode(&msg.data) {
+                    let _ = tx.send(frame);
+                }
+            }
+        })
+    }));
+
+    let offer = pc.create_offer(None).await?;
+    pc.set_local_description(offer.clone()).await?;
+    let answer_sdp = manager
+        .handle_offer(device_id.to_owned(), offer.sdp, host_ice_tx)
+        .await?;
+    pc.set_remote_description(RTCSessionDescription::answer(answer_sdp)?)
+        .await?;
+
+    let pc_for_ice = Arc::clone(&pc);
+    let host_ice_task = tokio::spawn(async move {
+        while let Some(cand_json) = host_ice_rx.recv().await {
+            if let Ok(init) = serde_json::from_str::<RTCIceCandidateInit>(&cand_json) {
+                let _ = pc_for_ice.add_ice_candidate(init).await;
+            }
+        }
+    });
+    let manager_for_ice = Arc::clone(manager);
+    let dev_id = device_id.to_owned();
+    let client_ice_task = tokio::spawn(async move {
+        while let Some(cand_json) = client_ice_rx.recv().await {
+            let _ = manager_for_ice
+                .add_ice_candidate(dev_id.clone(), cand_json)
+                .await;
+        }
+    });
+
+    timeout(Duration::from_secs(5), input_open_rx).await??;
+    timeout(Duration::from_secs(5), ctrl_open_rx).await??;
+    timeout(Duration::from_secs(5), files_open_rx).await??;
+
+    Ok(ConnectedClient {
+        pc,
+        input_dc,
+        control_dc,
+        control_rx,
+        file_rx,
+        host_ice_task,
+        client_ice_task,
+    })
+}
+
+#[tokio::test]
+async fn webrtc_large_download_over_512kib_and_select_display_updates_input_sink() -> TestResult {
+    let root = temp_dir_path("large-dl-display");
+    let receive_dir = root.join("downloads");
+    let browse_root = root.join("browse");
+    fs::create_dir_all(&receive_dir)?;
+    fs::create_dir_all(&browse_root)?;
+
+    // 700 KiB exceeds DEFAULT_DOWNLOAD_INITIAL_CREDITS (8 * 64 KiB = 512 KiB).
+    let large_bytes: Vec<u8> = (0..(700 * 1024))
+        .map(|i| ((i * 73 + 17) % 256) as u8)
+        .collect();
+    fs::write(browse_root.join("large.bin"), &large_bytes)?;
+
+    let primary = sample_display();
+    let secondary = DisplayInfo {
+        id: 2,
+        name: "Synthetic Secondary".to_owned(),
+        width: 1920,
+        height: 1080,
+        origin_x: 320,
+        origin_y: 0,
+        scale_factor: 2.0,
+        is_primary: false,
+    };
+
+    let TestHarness {
+        manager,
+        capture,
+        mut display_rx,
+        ..
+    } = build_manager_with_displays(
+        receive_dir,
+        browse_root,
+        vec![primary.clone(), secondary.clone()],
+        1,
+    )?;
+
+    let mut client = connect_data_client(&manager, "dev-large").await?;
+
+    // 1. Download > 512 KiB using incremental WindowCredit frames.
+    client
+        .control_dc
+        .send_text(encode_control(&ControlMessage::FileControl(
+            FileControlMessage::DownloadRequest {
+                transfer_id: 77,
+                path: "large.bin".to_owned(),
+            },
+        ))?)
+        .await?;
+
+    let mut dl_chunks = BTreeMap::<u64, Vec<u8>>::new();
+    let mut dl_expected_sha = String::new();
+    let mut dl_done = false;
+    let mut dl_err: Option<String> = None;
+    timeout(Duration::from_secs(10), async {
+        while !dl_done {
+            tokio::select! {
+                Some(msg) = client.control_rx.recv() => {
+                    match msg {
+                        ControlMessage::FileControl(FileControlMessage::DownloadStart {
+                            transfer_id: 77,
+                            sha256_hex,
+                            ..
+                        }) => {
+                            dl_expected_sha = sha256_hex;
+                        }
+                        ControlMessage::FileControl(FileControlMessage::TransferError {
+                            transfer_id: 77,
+                            reason,
+                        }) => {
+                            dl_err = Some(reason);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                Some(frame) = client.file_rx.recv() => {
+                    if frame.transfer_id == 77 {
+                        let is_last = (frame.flags & FILE_FLAG_LAST_CHUNK) != 0;
+                        dl_chunks.insert(frame.seq, frame.payload);
+                        if !is_last {
+                            let credit = ControlMessage::FileControl(
+                                FileControlMessage::WindowCredit {
+                                    transfer_id: 77,
+                                    credits: 1,
+                                },
+                            );
+                            if let Ok(encoded) = encode_control(&credit) {
+                                let _ = client.control_dc.send_text(encoded).await;
+                            }
+                        } else {
+                            dl_done = true;
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await?;
+    assert!(dl_err.is_none(), "large download failed: {dl_err:?}");
+    assert!(dl_done, "large download stalled waiting for credits");
+    assert!(dl_chunks.len() > 8, "expected more than 8 initial-credit chunks");
+    let mut reassembled = Vec::with_capacity(large_bytes.len());
+    for (_seq, chunk) in dl_chunks {
+        reassembled.extend_from_slice(&chunk);
+    }
+    assert_eq!(reassembled, large_bytes);
+    assert_eq!(sha256_hex(&reassembled), dl_expected_sha);
+
+    // 2. SelectDisplay must update InputSink's active DisplayInfo.
+    client
+        .control_dc
+        .send_text(encode_control(&ControlMessage::SelectDisplay {
+            display_id: 2,
+        })?)
+        .await?;
+    let switched = timeout(Duration::from_secs(2), display_rx.recv())
+        .await?
+        .ok_or("missing set_active_display on SelectDisplay")?;
+    assert_eq!(switched, secondary);
+
+    // 3. Display reconfiguration unplugging display 2 falls back to primary and updates InputSink.
+    capture.lock().await.simulate_reconfiguration(vec![primary.clone()]);
+    manager.notify_display_reconfiguration().await;
+    let reconfigured = timeout(Duration::from_secs(2), display_rx.recv())
+        .await?
+        .ok_or("missing set_active_display on reconfiguration")?;
+    assert_eq!(reconfigured, primary);
+
+    client.host_ice_task.abort();
+    client.client_ice_task.abort();
+    let _ = client.pc.close().await;
+    manager.close_active_session().await;
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn webrtc_session_replacement_does_not_clear_new_session_input_or_power() -> TestResult {
+    let root = temp_dir_path("replace-race");
+    let receive_dir = root.join("downloads");
+    let browse_root = root.join("browse");
+    fs::create_dir_all(&receive_dir)?;
+    fs::create_dir_all(&browse_root)?;
+
+    let TestHarness {
+        manager,
+        mut input_rx,
+        power,
+        ..
+    } = build_manager(receive_dir, browse_root)?;
+
+    let client1 = connect_data_client(&manager, "dev-1").await?;
+    assert_eq!(power.lock().await.connected_count, 1);
+    assert!(power.lock().await.active);
+
+    let meta_press = InputEvent::Key {
+        code: KeyCode::MetaLeft,
+        pressed: true,
+    };
+    let meta_release = InputEvent::Key {
+        code: KeyCode::MetaLeft,
+        pressed: false,
+    };
+    client1
+        .input_dc
+        .send_text(serde_json::to_string(&meta_press)?)
+        .await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), input_rx.recv()).await?,
+        Some(meta_press)
+    );
+
+    // Replacing client1 with client2 releases MetaLeft and transitions power cleanly.
+    let client2 = connect_data_client(&manager, "dev-2").await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), input_rx.recv()).await?,
+        Some(meta_release)
+    );
+    {
+        let p = power.lock().await;
+        assert_eq!(p.connected_count, 2);
+        assert_eq!(p.closed_count, 1);
+        assert!(p.active);
+    }
+
+    let key_a_press = InputEvent::Key {
+        code: KeyCode::KeyA,
+        pressed: true,
+    };
+    let key_a_release = InputEvent::Key {
+        code: KeyCode::KeyA,
+        pressed: false,
+    };
+    client2
+        .input_dc
+        .send_text(serde_json::to_string(&key_a_press)?)
+        .await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), input_rx.recv()).await?,
+        Some(key_a_press)
+    );
+
+    // Closing the replaced client1 must NOT release client2's KeyA or power assertion.
+    let _ = client1.pc.close().await;
+    let stale_release = timeout(Duration::from_millis(400), input_rx.recv()).await;
+    assert!(
+        stale_release.is_err(),
+        "stale session teardown cleared new session key: {stale_release:?}"
+    );
+    {
+        let p = power.lock().await;
+        assert_eq!(p.closed_count, 1);
+        assert!(p.active);
+    }
+
+    // Closing client2 releases KeyA and power assertion cleanly.
+    let _ = client2.pc.close().await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), input_rx.recv()).await?,
+        Some(key_a_release)
+    );
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let p = power.lock().await;
+            if p.closed_count == 2 && !p.active {
+                break;
+            }
+            drop(p);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+
+    client1.host_ice_task.abort();
+    client1.client_ice_task.abort();
+    client2.host_ice_task.abort();
+    client2.client_ice_task.abort();
+    manager.close_active_session().await;
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
