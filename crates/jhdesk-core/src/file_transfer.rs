@@ -150,6 +150,9 @@ impl IncomingFileTransfer {
         if seq != self.next_seq {
             return Err(CoreError::InvalidFrame);
         }
+        if data.is_empty() && (self.total_bytes > 0 || self.next_seq > 0) {
+            return Err(CoreError::InvalidFrame);
+        }
 
         let chunk_len = u64::try_from(data.len()).map_err(|_| CoreError::PayloadTooLarge)?;
         let new_total = self
@@ -438,28 +441,64 @@ fn resolve_list_target(canonical_root: &Path, requested: Option<&str>) -> Result
     }
 
     let req_path = Path::new(req);
-    let has_parent_dir = req_path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir));
-    let candidate = canonical_root.join(req_path);
-
-    let resolved = match fs::canonicalize(&candidate) {
-        Ok(path) => path,
-        Err(err) => {
-            let is_symlink = fs::symlink_metadata(&candidate)
-                .map(|meta| meta.file_type().is_symlink())
-                .unwrap_or(false);
-            if req_path.is_absolute() || has_parent_dir || is_symlink {
-                return Err(CoreError::PathRejected);
-            }
-            return Err(CoreError::Io(err.to_string()));
-        }
+    let resolved = if req_path.is_absolute() {
+        fs::canonicalize(req_path).map_err(|_| CoreError::PathRejected)?
+    } else {
+        walk_relative_inside_root(canonical_root, req_path)?
     };
 
     if !resolved.starts_with(canonical_root) || !resolved.is_dir() {
         return Err(CoreError::PathRejected);
     }
     Ok(resolved)
+}
+
+fn walk_relative_inside_root(canonical_root: &Path, req_path: &Path) -> Result<PathBuf, CoreError> {
+    let has_parent_dir = req_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir));
+    let mut current = canonical_root.to_path_buf();
+
+    for component in req_path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let Some(parent) = current.parent() else {
+                    return Err(CoreError::PathRejected);
+                };
+                if !parent.starts_with(canonical_root) {
+                    return Err(CoreError::PathRejected);
+                }
+                current = parent.to_path_buf();
+            }
+            Component::Normal(segment) => {
+                let next = current.join(segment);
+                let sym_meta = match fs::symlink_metadata(&next) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        if has_parent_dir {
+                            return Err(CoreError::PathRejected);
+                        }
+                        return Err(CoreError::Io(err.to_string()));
+                    }
+                    Err(_) => return Err(CoreError::PathRejected),
+                };
+
+                if sym_meta.file_type().is_symlink() {
+                    let target = fs::canonicalize(&next).map_err(|_| CoreError::PathRejected)?;
+                    if !target.starts_with(canonical_root) {
+                        return Err(CoreError::PathRejected);
+                    }
+                    current = target;
+                } else {
+                    current = next;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return Err(CoreError::PathRejected),
+        }
+    }
+
+    fs::canonicalize(&current).map_err(|_| CoreError::PathRejected)
 }
 
 fn open_new_part_file(path: &Path) -> io::Result<File> {

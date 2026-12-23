@@ -229,7 +229,11 @@ fn list_directory_safe_lists_inside_root_and_rejects_escapes(
         #[cfg(unix)]
         "escape-file",
         #[cfg(unix)]
+        "escape-dir/missing",
+        #[cfg(unix)]
         "dangling-escape",
+        #[cfg(unix)]
+        "dangling-escape/sub",
     ] {
         assert_eq!(
             list_directory_safe(root.path(), Some(bad)),
@@ -277,11 +281,14 @@ fn incoming_file_transfer_verifies_sha256_commits_atomically_and_cleans_part_on_
     assert!(!base.path().join("corrupt.bin").exists());
     assert!(part_files_in(base.path())?.is_empty());
 
-    // 3. Non-contiguous seq and writes exceeding total_bytes are rejected.
+    // 3. Non-contiguous seq, empty chunks on non-empty transfers, and writes exceeding total_bytes are rejected.
     let mut guard_tx =
         IncomingFileTransfer::start(base.path(), 3, "guard.bin", 4, sha256_hex(b"abcd"))?;
     assert_eq!(guard_tx.write_chunk(1, b"ab"), Err(CoreError::InvalidFrame));
+    assert_eq!(guard_tx.write_chunk(0, b""), Err(CoreError::InvalidFrame));
     assert_eq!(guard_tx.write_chunk(0, b"abcde"), Err(CoreError::PayloadTooLarge));
+    assert_eq!(guard_tx.write_chunk(0, b"ab"), Ok(2));
+    assert_eq!(guard_tx.write_chunk(1, b""), Err(CoreError::InvalidFrame));
     guard_tx.cancel()?;
     assert!(!base.path().join("guard.bin").exists());
     assert!(part_files_in(base.path())?.is_empty());
@@ -312,10 +319,21 @@ fn incoming_file_transfer_verifies_sha256_commits_atomically_and_cleans_part_on_
     );
     assert!(part_files_in(base.path())?.is_empty());
 
-    // 7. Zero-byte file transfer succeeds cleanly.
+    // 7. Zero-byte file transfer succeeds cleanly (with optional single empty chunk only).
     let empty_tx = IncomingFileTransfer::start(base.path(), 7, "empty.txt", 0, sha256_hex(b""))?;
     let empty_path = empty_tx.finish()?;
     assert_eq!(fs::read(&empty_path)?, Vec::<u8>::new());
+    assert!(part_files_in(base.path())?.is_empty());
+
+    let mut empty_chunk_tx =
+        IncomingFileTransfer::start(base.path(), 8, "empty-chunk.txt", 0, sha256_hex(b""))?;
+    assert_eq!(empty_chunk_tx.write_chunk(0, b""), Ok(0));
+    assert_eq!(
+        empty_chunk_tx.write_chunk(1, b""),
+        Err(CoreError::InvalidFrame)
+    );
+    let empty_chunk_path = empty_chunk_tx.finish()?;
+    assert_eq!(fs::read(&empty_chunk_path)?, Vec::<u8>::new());
     assert!(part_files_in(base.path())?.is_empty());
 
     Ok(())
