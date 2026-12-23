@@ -619,6 +619,106 @@ async fn desktop_file_manager_uploads_32kib_chunks_downloads_with_sha256_and_cle
     Ok(())
 }
 
+#[tokio::test]
+async fn early_transfer_complete_ignores_pending_upload_and_stops_active_pump() -> TestResult {
+    let dir = TempDir::new("early-complete")?;
+    let recv_dir = dir.path.join("recv");
+    fs::create_dir_all(&recv_dir)?;
+
+    let upload_data = deterministic_bytes(100 * 1024, 17, 3);
+    let upload_path = dir.path.join("early.bin");
+    fs::write(&upload_path, &upload_data)?;
+
+    let transport = Arc::new(MockTransport::new());
+    let manager = DesktopFileManager::new(
+        Arc::clone(&transport) as Arc<dyn FileTransport>,
+        recv_dir,
+    );
+
+    // Poll enqueue_upload once so transfer_id 1 is deterministically in UploadSlot::Pending
+    // paused at spawn_blocking(OutgoingFileTransfer::open).
+    let mut up_fut = Box::pin(manager.enqueue_upload(upload_path.clone()));
+    assert!(matches!(futures_util::poll!(&mut up_fut), std::task::Poll::Pending));
+    let pending_before = manager
+        .progress_snapshot()
+        .into_iter()
+        .find(|p| p.transfer_id == 1)
+        .ok_or("missing pending upload progress")?;
+    assert_eq!(pending_before.state, TransferState::Pending);
+
+    // Spurious early TransferComplete must NOT remove or complete a Pending upload.
+    manager
+        .handle_file_control(FileControlMessage::TransferComplete { transfer_id: 1 })
+        .await;
+    let pending_after = manager
+        .progress_snapshot()
+        .into_iter()
+        .find(|p| p.transfer_id == 1)
+        .ok_or("missing pending upload progress after early TransferComplete")?;
+    assert_eq!(pending_after.state, TransferState::Pending);
+
+    // Completing enqueue_upload transitions transfer 1 to Active (not Completed).
+    let upload_id_1 = up_fut.await?;
+    assert_eq!(upload_id_1, 1);
+    let active_after = manager
+        .progress_snapshot()
+        .into_iter()
+        .find(|p| p.transfer_id == upload_id_1)
+        .ok_or("missing active upload progress")?;
+    assert_eq!(active_after.state, TransferState::Active);
+
+    // TransferComplete while pump is in settle delay marks Completed and stops pump cleanly.
+    manager
+        .handle_file_control(FileControlMessage::TransferComplete {
+            transfer_id: upload_id_1,
+        })
+        .await;
+    let done_1 = manager
+        .progress_snapshot()
+        .into_iter()
+        .find(|p| p.transfer_id == upload_id_1)
+        .ok_or("missing completed upload 1 progress")?;
+    assert_eq!(done_1.state, TransferState::Completed);
+    assert_eq!(done_1.bytes_done, upload_data.len() as u64);
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    manager
+        .handle_file_control(FileControlMessage::WindowCredit {
+            transfer_id: upload_id_1,
+            credits: 4,
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(transport.chunks()?.is_empty());
+
+    // TransferComplete while pump is waiting on WindowCredit exits cleanly with no extra chunks.
+    let upload_id_2 = manager.enqueue_upload(upload_path).await?;
+    transport.wait_for_chunks(1).await?;
+    manager
+        .handle_file_control(FileControlMessage::TransferComplete {
+            transfer_id: upload_id_2,
+        })
+        .await;
+    let done_2 = manager
+        .progress_snapshot()
+        .into_iter()
+        .find(|p| p.transfer_id == upload_id_2)
+        .ok_or("missing completed upload 2 progress")?;
+    assert_eq!(done_2.state, TransferState::Completed);
+    assert_eq!(done_2.bytes_done, upload_data.len() as u64);
+
+    manager
+        .handle_file_control(FileControlMessage::WindowCredit {
+            transfer_id: upload_id_2,
+            credits: 4,
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(transport.chunks()?.len(), 1);
+
+    Ok(())
+}
+
 struct NoopInputSink;
 
 impl InputSink for NoopInputSink {

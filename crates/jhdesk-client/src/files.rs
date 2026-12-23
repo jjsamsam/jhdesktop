@@ -465,23 +465,36 @@ impl DesktopFileManager {
                 let _ = self.cancel_local(transfer_id).await;
             }
             FileControlMessage::TransferComplete { transfer_id } => {
-                let upload_slot = {
+                let active_upload = {
                     let mut guard = match self.inner.state.lock() {
                         Ok(g) => g,
                         Err(_) => return,
                     };
-                    let removed = guard.uploads.remove(&transfer_id);
-                    if let Some(progress) = guard.progress.get_mut(&transfer_id) {
-                        if progress.direction == TransferDirection::Upload
-                            && !progress.state.is_terminal()
-                        {
-                            progress.bytes_done = progress.total_bytes;
-                            progress.state = TransferState::Completed;
+                    let active = match guard.uploads.get(&transfer_id) {
+                        Some(UploadSlot::Active { .. }) => guard.uploads.remove(&transfer_id),
+                        _ => None,
+                    };
+                    if active.is_some() {
+                        if let Some(progress) = guard.progress.get_mut(&transfer_id) {
+                            if progress.direction == TransferDirection::Upload
+                                && !progress.state.is_terminal()
+                            {
+                                progress.bytes_done = progress.total_bytes;
+                                progress.state = TransferState::Completed;
+                            }
                         }
                     }
-                    removed
+                    active
                 };
-                if let Some(UploadSlot::Active { transfer, .. }) = upload_slot {
+                if let Some(UploadSlot::Active {
+                    transfer,
+                    cancelled,
+                    cancel_tx,
+                    ..
+                }) = active_upload
+                {
+                    cancelled.store(true, Ordering::Release);
+                    let _ = cancel_tx.send(true);
                     drop_outgoing_arc(transfer).await;
                 }
             }
@@ -1059,8 +1072,8 @@ async fn pump_outgoing_upload(
 ) {
     tokio::select! {
         _ = tokio::time::sleep(UPLOAD_START_SETTLE_DELAY) => {}
-        _ = cancel_rx.changed() => {
-            if *cancel_rx.borrow() {
+        changed = cancel_rx.changed() => {
+            if changed.is_err() || *cancel_rx.borrow() {
                 drop_outgoing_arc(transfer_arc).await;
                 return;
             }
@@ -1128,8 +1141,8 @@ async fn pump_outgoing_upload(
                 }
                 tokio::select! {
                     _ = credit_notify.notified() => {}
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow() {
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
                             break;
                         }
                     }
