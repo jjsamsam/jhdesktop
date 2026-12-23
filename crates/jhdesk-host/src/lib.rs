@@ -1,5 +1,10 @@
+pub mod capture;
 pub mod config;
+pub mod encoder;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod network;
+pub mod quality;
 pub mod server;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -12,6 +17,10 @@ pub enum HostError {
     Tls(String),
     #[error("server error: {0}")]
     Server(String),
+    #[error("capture error: {0}")]
+    Capture(String),
+    #[error("encoder error: {0}")]
+    Encoder(String),
     #[error("authentication failed")]
     AuthFailed,
     #[error("bad request: {0}")]
