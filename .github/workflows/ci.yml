@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'plan*'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  web-client:
+    name: Web Client (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web-client/package-lock.json
+
+      - name: Install dependencies
+        run: npm --prefix web-client ci
+
+      - name: Typecheck
+        run: npm --prefix web-client run typecheck
+
+      - name: Run tests
+        run: npm --prefix web-client test -- --run
+
+      - name: Build production bundle
+        run: npm --prefix web-client run build
+
+  macos-arm64:
+    name: Rust Workspace (macOS arm64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web-client/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build web client assets
+        run: |
+          npm --prefix web-client ci
+          npm --prefix web-client run build
+
+      - name: Verify unsafe policy
+        run: |
+          python3 - <<'EOF'
+          import pathlib
+          import re
+          import sys
+
+          allowed = {
+              "crates/jhdesk-host/src/macos/display_observer.rs",
+              "crates/jhdesk-host/src/macos/login_item.rs",
+              "crates/jhdesk-host/src/macos/power.rs",
+              "crates/jhdesk-host/src/macos/videotoolbox.rs",
+              "crates/jhdesk-client/src/platform/macos_decoder.rs",
+              "crates/jhdesk-client/src/platform/macos_hook.rs",
+              "crates/jhdesk-client/src/platform/windows_decoder.rs",
+              "crates/jhdesk-client/src/platform/windows_hook.rs",
+          }
+
+          violations = []
+          for path in sorted(pathlib.Path("crates").rglob("*.rs")):
+              rel = path.as_posix()
+              if rel in allowed:
+                  continue
+              for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                  stripped = line.strip()
+                  if stripped.startswith("//") or "forbid(unsafe_code)" in stripped:
+                      continue
+                  if re.search(r"\bunsafe\b", stripped):
+                      violations.append(f"{rel}:{lineno}: {stripped}")
+
+          if violations:
+              print("Disallowed unsafe usage found:", file=sys.stderr)
+              for item in violations:
+                  print(f"  {item}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Unsafe policy check passed ({len(allowed)} pre-approved FFI files).")
+          EOF
+
+      - name: Check workspace targets
+        run: cargo check --workspace --all-targets
+
+      - name: Lint workspace with clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  windows-x64:
+    name: Core & Desktop Client (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check core and client targets
+        run: cargo check -p jhdesk-core -p jhdesk-client --all-targets
+
+      - name: Lint core and client with clippy
+        run: cargo clippy -p jhdesk-core -p jhdesk-client --all-targets -- -D warnings
+
+      - name: Run core and client tests
+        run: cargo test -p jhdesk-core -p jhdesk-client
