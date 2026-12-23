@@ -20,8 +20,8 @@ use jhdesk_client::store::{
 };
 use jhdesk_client::tls::{install_default_crypto_provider, probe_server_fingerprint};
 use jhdesk_client::ui::{
-    configure_theme, default_keymap, render_ui, ClientUiState, SessionStatus, UiAction, UiEffect,
-    VideoCanvasInfo,
+    configure_theme, default_keymap, render_ui, ClientUiState, PointerButtonTracker,
+    SessionEventGate, SessionStatus, UiAction, UiEffect, VideoCanvasInfo,
 };
 use jhdesk_client::video::{create_platform_decoder, DecodedFrame};
 use jhdesk_client::ClientError;
@@ -63,11 +63,24 @@ enum RuntimeCommand {
     Shutdown,
 }
 
+struct ConnectOutcome {
+    session_id: u64,
+    host: SavedHost,
+    result: Result<(DesktopRtcClient, tokio_mpsc::UnboundedReceiver<ClientConnectionEvent>), ClientError>,
+}
+
 struct ActiveSessionHandles {
     host_id: String,
     rtc: Arc<DesktopRtcClient>,
     file_manager: Arc<DesktopFileManager>,
     decode_tx: std_mpsc::SyncSender<EncodedVideoPacket>,
+    event_forward_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveSessionHandles {
+    fn drop(&mut self) {
+        self.event_forward_task.abort();
+    }
 }
 
 struct JhdeskApp {
@@ -83,6 +96,7 @@ struct JhdeskApp {
     was_focused: bool,
     clear_texture_pending: bool,
     last_pointer_pos: Option<(f32, f32)>,
+    pointer_buttons: PointerButtonTracker,
     last_canvas: Option<VideoCanvasInfo>,
     runtime_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -147,10 +161,12 @@ impl JhdeskApp {
                 rt.block_on(async move {
                     let forward_cmd_tx = runtime_cmd_tx.clone();
                     let forward_ui_tx = runtime_ui_tx.clone();
+                    let forward_repaint_ctx = Arc::clone(&runtime_repaint_ctx);
                     tokio::spawn(async move {
                         while let Some(event) = input_rx.recv().await {
                             if matches!(event, InputEvent::ReleaseAll) {
                                 let _ = forward_ui_tx.send(UiAction::SetKeyboardCapture(false));
+                                request_repaint(&forward_repaint_ctx);
                             }
                             let _ = forward_cmd_tx.send(RuntimeCommand::SendInput(event));
                         }
@@ -181,6 +197,7 @@ impl JhdeskApp {
             was_focused: true,
             clear_texture_pending: false,
             last_pointer_pos: None,
+            pointer_buttons: PointerButtonTracker::new(),
             last_canvas: None,
             runtime_thread: Some(runtime_thread),
         })
@@ -227,6 +244,9 @@ impl JhdeskApp {
                 }
                 UiEffect::Disconnect => {
                     self.keyboard_hook.set_active(false);
+                    for ev in self.pointer_buttons.release_all() {
+                        let _ = self.cmd_tx.send(RuntimeCommand::SendInput(ev));
+                    }
                     if let Ok(mut slot) = self.latest_frame.lock() {
                         *slot = None;
                     }
@@ -275,59 +295,67 @@ impl JhdeskApp {
     fn forward_pointer_events(&mut self, ctx: &egui::Context) {
         if self.ui_state.session_status != SessionStatus::Connected {
             self.last_pointer_pos = None;
-            return;
-        }
-        let Some(canvas) = self.last_canvas else {
-            return;
-        };
-        if !canvas.pointer_over_canvas {
+            for ev in self.pointer_buttons.release_all() {
+                let _ = self.cmd_tx.send(RuntimeCommand::SendInput(ev));
+            }
             return;
         }
 
         let natural_scroll = self.ui_state.active_natural_scroll;
+        let canvas = self.last_canvas;
         let mut events = Vec::new();
 
         ctx.input(|input| {
-            if let Some(pos) = input.pointer.hover_pos() {
-                if let Some((nx, ny)) = project_window_pointer_to_normalized(
+            let projected_pos = canvas.and_then(|c| {
+                if !c.pointer_over_canvas {
+                    return None;
+                }
+                let pos = input.pointer.hover_pos()?;
+                project_window_pointer_to_normalized(
                     pos.x,
                     pos.y,
-                    canvas.viewport,
-                    canvas.video_size,
-                    canvas.fit_mode,
-                ) {
-                    if self.last_pointer_pos != Some((nx, ny)) {
-                        self.last_pointer_pos = Some((nx, ny));
-                        events.push(InputEvent::MouseMoveAbs { x: nx, y: ny });
-                    }
-                    for ev in &input.events {
-                        match ev {
-                            egui::Event::PointerButton {
-                                button, pressed, ..
-                            } => {
-                                let mapped = match button {
-                                    egui::PointerButton::Primary => Some(MouseButton::Left),
-                                    egui::PointerButton::Secondary => Some(MouseButton::Right),
-                                    egui::PointerButton::Middle => Some(MouseButton::Middle),
-                                    _ => None,
-                                };
-                                if let Some(btn) = mapped {
-                                    events.push(InputEvent::MouseButton {
-                                        button: btn,
-                                        pressed: *pressed,
-                                    });
-                                }
+                    c.viewport,
+                    c.video_size,
+                    c.fit_mode,
+                )
+            });
+            let inside_canvas = projected_pos.is_some();
+
+            if let Some((nx, ny)) = projected_pos {
+                if self.last_pointer_pos != Some((nx, ny)) {
+                    self.last_pointer_pos = Some((nx, ny));
+                    events.push(InputEvent::MouseMoveAbs { x: nx, y: ny });
+                }
+            }
+
+            for ev in &input.events {
+                match ev {
+                    egui::Event::PointerButton {
+                        button, pressed, ..
+                    } => {
+                        let mapped = match button {
+                            egui::PointerButton::Primary => Some(MouseButton::Left),
+                            egui::PointerButton::Secondary => Some(MouseButton::Right),
+                            egui::PointerButton::Middle => Some(MouseButton::Middle),
+                            _ => None,
+                        };
+                        if let Some(btn) = mapped {
+                            if let Some(out) =
+                                self.pointer_buttons
+                                    .on_button_event(btn, *pressed, inside_canvas)
+                            {
+                                events.push(out);
                             }
-                            egui::Event::MouseWheel { delta, .. } => {
-                                let dy = if natural_scroll { -delta.y } else { delta.y };
-                                events.push(InputEvent::Scroll {
-                                    dx: delta.x,
-                                    dy,
-                                });
-                            }
-                            _ => {}
                         }
                     }
+                    egui::Event::MouseWheel { delta, .. } if inside_canvas => {
+                        let dy = if natural_scroll { -delta.y } else { delta.y };
+                        events.push(InputEvent::Scroll {
+                            dx: delta.x,
+                            dy,
+                        });
+                    }
+                    _ => {}
                 }
             }
         });
@@ -343,6 +371,9 @@ impl eframe::App for JhdeskApp {
         let focused = ctx.input(|i| i.focused);
         if self.was_focused && !focused {
             self.keyboard_hook.set_active(false);
+            for ev in self.pointer_buttons.release_all() {
+                let _ = self.cmd_tx.send(RuntimeCommand::SendInput(ev));
+            }
             let effects = self.ui_state.apply_action(UiAction::WindowFocusLost);
             self.handle_effects(effects, focused);
         } else if !self.was_focused && focused {
@@ -444,7 +475,11 @@ async fn run_runtime_loop(
         }
     };
 
-    let (conn_event_tx, mut conn_event_rx) = tokio_mpsc::unbounded_channel();
+    let (conn_event_tx, mut conn_event_rx) =
+        tokio_mpsc::unbounded_channel::<(u64, ClientConnectionEvent)>();
+    let (connect_res_tx, mut connect_res_rx) = tokio_mpsc::unbounded_channel::<ConnectOutcome>();
+    let mut session_gate = SessionEventGate::new();
+    let mut pending_connect: Option<(u64, tokio::task::JoinHandle<()>)> = None;
     let mut active_session: Option<ActiveSessionHandles> = None;
     let mut clipboard_tick = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
     let mut transfer_tick = tokio::time::interval(TRANSFER_SYNC_INTERVAL);
@@ -522,10 +557,18 @@ async fn run_runtime_loop(
                         }
                     }
                     RuntimeCommand::Connect { host, codec } => {
-                        teardown_session(&mut active_session).await;
+                        cancel_and_teardown(
+                            &mut session_gate,
+                            &mut pending_connect,
+                            &mut active_session,
+                        )
+                        .await;
+                        last_transfers.clear();
+                        let session_id = session_gate.start_session();
                         let token = match credential_store.get_token(&host.host_id) {
                             Ok(Some(tok)) => tok,
                             Ok(None) => {
+                                session_gate.clear();
                                 let _ = ui_tx.send(UiAction::SessionDisconnected { reason: None });
                                 let _ = ui_tx.send(UiAction::OpenPairing {
                                     host_id: host.host_id,
@@ -534,6 +577,7 @@ async fn run_runtime_loop(
                                 continue;
                             }
                             Err(err) => {
+                                session_gate.clear();
                                 let _ = ui_tx.send(UiAction::SessionDisconnected {
                                     reason: Some(format!("Credential store error: {err}")),
                                 });
@@ -542,48 +586,27 @@ async fn run_runtime_loop(
                             }
                         };
 
-                        match DesktopRtcClient::connect(&host, &token, codec, conn_event_tx.clone()).await {
-                            Ok(client) => {
-                                let rtc = Arc::new(client);
-                                let receive_dir = host
-                                    .receive_dir
-                                    .clone()
-                                    .unwrap_or_else(default_receive_dir);
-                                let file_manager = Arc::new(DesktopFileManager::new(
-                                    Arc::clone(&rtc) as Arc<dyn jhdesk_client::files::FileTransport>,
-                                    receive_dir,
-                                ));
-                                let (decode_tx, decode_rx) =
-                                    std_mpsc::sync_channel(DECODE_QUEUE_CAPACITY);
-                                last_transfers.clear();
-                                spawn_decode_thread(
-                                    decode_rx,
-                                    Arc::clone(&latest_frame),
-                                    Arc::clone(&repaint_ctx),
-                                    Arc::clone(&rtc),
-                                );
-                                active_session = Some(ActiveSessionHandles {
-                                    host_id: host.host_id,
-                                    rtc,
-                                    file_manager,
-                                    decode_tx,
-                                });
-                            }
-                            Err(ClientError::AuthRevoked) => {
-                                let _ = ui_tx.send(UiAction::AuthRevoked {
-                                    host_id: host.host_id,
-                                });
-                            }
-                            Err(err) => {
-                                let _ = ui_tx.send(UiAction::SessionDisconnected {
-                                    reason: Some(err.to_string()),
-                                });
-                            }
-                        }
-                        request_repaint(&repaint_ctx);
+                        let outcome_tx = connect_res_tx.clone();
+                        let connect_task = tokio::spawn(async move {
+                            let (raw_tx, raw_rx) = tokio_mpsc::unbounded_channel();
+                            let result = DesktopRtcClient::connect(&host, &token, codec, raw_tx)
+                                .await
+                                .map(|client| (client, raw_rx));
+                            let _ = outcome_tx.send(ConnectOutcome {
+                                session_id,
+                                host,
+                                result,
+                            });
+                        });
+                        pending_connect = Some((session_id, connect_task));
                     }
                     RuntimeCommand::Disconnect => {
-                        teardown_session(&mut active_session).await;
+                        cancel_and_teardown(
+                            &mut session_gate,
+                            &mut pending_connect,
+                            &mut active_session,
+                        )
+                        .await;
                     }
                     RuntimeCommand::SendControl(msg) => {
                         if let Some(session) = active_session.as_ref() {
@@ -604,6 +627,7 @@ async fn run_runtime_loop(
                             for path in paths {
                                 let fm = Arc::clone(&session.file_manager);
                                 let tx = ui_tx.clone();
+                                let repaint = Arc::clone(&repaint_ctx);
                                 tokio::spawn(async move {
                                     if let Err(err) = fm.enqueue_upload(path).await {
                                         let _ = tx.send(UiAction::ReportError(format!(
@@ -613,6 +637,7 @@ async fn run_runtime_loop(
                                     let _ = tx.send(UiAction::TransfersUpdated(
                                         fm.progress_snapshot(),
                                     ));
+                                    request_repaint(&repaint);
                                 });
                             }
                         }
@@ -623,6 +648,7 @@ async fn run_runtime_loop(
                                 let _ = ui_tx.send(UiAction::ReportError(format!(
                                     "directory listing failed: {err}"
                                 )));
+                                request_repaint(&repaint_ctx);
                             }
                         }
                     }
@@ -636,6 +662,7 @@ async fn run_runtime_loop(
                             let _ = ui_tx.send(UiAction::TransfersUpdated(
                                 session.file_manager.progress_snapshot(),
                             ));
+                            request_repaint(&repaint_ctx);
                         }
                     }
                     RuntimeCommand::CancelTransfer { transfer_id } => {
@@ -644,32 +671,119 @@ async fn run_runtime_loop(
                             let _ = ui_tx.send(UiAction::TransfersUpdated(
                                 session.file_manager.progress_snapshot(),
                             ));
+                            request_repaint(&repaint_ctx);
                         }
                     }
                     RuntimeCommand::PollClipboard => {
                         sync_local_clipboard(&mut clipboard_sync, active_session.as_ref()).await;
                     }
                     RuntimeCommand::Shutdown => {
-                        teardown_session(&mut active_session).await;
+                        cancel_and_teardown(
+                            &mut session_gate,
+                            &mut pending_connect,
+                            &mut active_session,
+                        )
+                        .await;
                         break;
                     }
                 }
             }
-            Some(ev) = conn_event_rx.recv() => {
+            Some(outcome) = connect_res_rx.recv() => {
+                if pending_connect
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == outcome.session_id)
+                {
+                    pending_connect = None;
+                }
+                if !session_gate.is_current(outcome.session_id) {
+                    if let Ok((client, _raw_rx)) = outcome.result {
+                        tokio::spawn(async move {
+                            let _ = client.disconnect().await;
+                        });
+                    }
+                    continue;
+                }
+                match outcome.result {
+                    Ok((client, mut raw_rx)) => {
+                        let rtc = Arc::new(client);
+                        let receive_dir = outcome
+                            .host
+                            .receive_dir
+                            .clone()
+                            .unwrap_or_else(default_receive_dir);
+                        let file_manager = Arc::new(DesktopFileManager::new(
+                            Arc::clone(&rtc) as Arc<dyn jhdesk_client::files::FileTransport>,
+                            receive_dir,
+                        ));
+                        let (decode_tx, decode_rx) =
+                            std_mpsc::sync_channel(DECODE_QUEUE_CAPACITY);
+                        last_transfers.clear();
+                        spawn_decode_thread(
+                            decode_rx,
+                            Arc::clone(&latest_frame),
+                            Arc::clone(&repaint_ctx),
+                            Arc::clone(&rtc),
+                        );
+                        let tagged_tx = conn_event_tx.clone();
+                        let session_id = outcome.session_id;
+                        let event_forward_task = tokio::spawn(async move {
+                            while let Some(ev) = raw_rx.recv().await {
+                                if tagged_tx.send((session_id, ev)).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        active_session = Some(ActiveSessionHandles {
+                            host_id: outcome.host.host_id,
+                            rtc,
+                            file_manager,
+                            decode_tx,
+                            event_forward_task,
+                        });
+                    }
+                    Err(ClientError::AuthRevoked) => {
+                        session_gate.clear();
+                        let _ = ui_tx.send(UiAction::AuthRevoked {
+                            host_id: outcome.host.host_id,
+                        });
+                    }
+                    Err(err) => {
+                        session_gate.clear();
+                        let _ = ui_tx.send(UiAction::SessionDisconnected {
+                            reason: Some(err.to_string()),
+                        });
+                    }
+                }
+                request_repaint(&repaint_ctx);
+            }
+            Some((session_id, ev)) = conn_event_rx.recv() => {
+                if !session_gate.is_current(session_id) {
+                    continue;
+                }
                 match ev {
                     ClientConnectionEvent::Connected => {
                         let _ = ui_tx.send(UiAction::SessionConnected);
                         sync_local_clipboard(&mut clipboard_sync, active_session.as_ref()).await;
                     }
                     ClientConnectionEvent::Disconnected { reason } => {
-                        teardown_session(&mut active_session).await;
+                        cancel_and_teardown(
+                            &mut session_gate,
+                            &mut pending_connect,
+                            &mut active_session,
+                        )
+                        .await;
                         let _ = ui_tx.send(UiAction::SessionDisconnected {
                             reason: Some(reason),
                         });
                     }
                     ClientConnectionEvent::AuthRevoked => {
                         let host_id = active_session.as_ref().map(|s| s.host_id.clone());
-                        teardown_session(&mut active_session).await;
+                        cancel_and_teardown(
+                            &mut session_gate,
+                            &mut pending_connect,
+                            &mut active_session,
+                        )
+                        .await;
                         if let Some(host_id) = host_id {
                             let _ = ui_tx.send(UiAction::AuthRevoked { host_id });
                         }
@@ -754,6 +868,7 @@ async fn run_runtime_loop(
                     if snapshot != last_transfers {
                         last_transfers.clone_from(&snapshot);
                         let _ = ui_tx.send(UiAction::TransfersUpdated(snapshot));
+                        request_repaint(&repaint_ctx);
                     }
                 }
             }
@@ -769,8 +884,17 @@ fn request_repaint(ctx_slot: &Arc<Mutex<Option<egui::Context>>>) {
     }
 }
 
-async fn teardown_session(session: &mut Option<ActiveSessionHandles>) {
+async fn cancel_and_teardown(
+    session_gate: &mut SessionEventGate,
+    pending_connect: &mut Option<(u64, tokio::task::JoinHandle<()>)>,
+    session: &mut Option<ActiveSessionHandles>,
+) {
+    session_gate.clear();
+    if let Some((_, handle)) = pending_connect.take() {
+        handle.abort();
+    }
     if let Some(handles) = session.take() {
+        handles.event_forward_task.abort();
         handles.file_manager.on_disconnect().await;
         let _ = handles.rtc.disconnect().await;
     }

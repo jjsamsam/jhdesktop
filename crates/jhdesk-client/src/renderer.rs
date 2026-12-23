@@ -12,7 +12,11 @@ use crate::video::{DecodedFrame, PixelFormat};
 use crate::ClientError;
 
 /// WGSL shader performing zero-CPU-copy BT.709 limited-range NV12 (`R8Unorm` Y + `Rg8Unorm` UV)
-/// to `Rgba8Unorm` conversion on the GPU.
+/// to linear `Rgba8UnormSrgb` conversion on the GPU.
+///
+/// `egui-wgpu`'s shader unconditionally applies `gamma_from_linear_rgba(textureSample(...))`,
+/// so the output attachment is `Rgba8UnormSrgb` and this fragment shader converts BT.709 gamma
+/// R'G'B' to linear RGB before returning.
 pub const NV12_TO_RGBA_WGSL: &str = r#"
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
@@ -29,6 +33,21 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
     return out;
 }
 
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(rgb.x),
+        srgb_to_linear_channel(rgb.y),
+        srgb_to_linear_channel(rgb.z),
+    );
+}
+
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
 @group(0) @binding(1) var uv_tex: texture_2d<f32>;
 @group(0) @binding(2) var tex_sampler: sampler;
@@ -43,12 +62,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let r = clamp(y + 1.5748 * v, 0.0, 1.0);
     let g = clamp(y - 0.187324 * u - 0.468124 * v, 0.0, 1.0);
     let b = clamp(y + 1.8556 * u, 0.0, 1.0);
-    return vec4<f32>(r, g, b, 1.0);
+    return vec4<f32>(srgb_to_linear(vec3<f32>(r, g, b)), 1.0);
 }
 "#;
 
-/// WGSL shader blitting a `Bgra8Unorm` texture into the registered `Rgba8Unorm` target texture.
-/// Hardware sampling handles BGRA -> RGBA channel swizzling with zero CPU conversion.
+/// WGSL shader blitting a `Bgra8UnormSrgb` texture into the registered `Rgba8UnormSrgb` target.
+/// Hardware sampling handles BGRA -> RGBA swizzling and sRGB -> linear decode, and the sRGB
+/// render target encodes back to sRGB with zero CPU conversion.
 pub const BGRA_TO_RGBA_WGSL: &str = r#"
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
@@ -75,7 +95,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Target format registered with `egui_wgpu::Renderer` (must be sRGB for `egui.wgsl`).
+pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// Input texture format for BGRA frames (hardware sRGB -> linear decode on sample).
+pub const BGRA_INPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
 /// Validated byte layout for uploading a `DecodedFrame` to GPU plane textures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,7 +340,7 @@ impl VideoTextureRenderer {
     }
 
     /// Uploads a decoded NV12 or BGRA frame to GPU textures, executes the WGSL render pass into
-    /// the registered `Rgba8Unorm` texture, and returns its `egui::TextureId`.
+    /// the registered `Rgba8UnormSrgb` texture, and returns its `egui::TextureId`.
     pub fn upload_frame(
         &mut self,
         render_state: &egui_wgpu::RenderState,
@@ -585,7 +609,7 @@ impl VideoTextureRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+            format: BGRA_INPUT_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });

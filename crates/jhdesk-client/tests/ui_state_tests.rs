@@ -4,15 +4,20 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+use eframe::wgpu;
 use jhdesk_client::input::{project_window_pointer_to_normalized, ViewportRect};
-use jhdesk_client::renderer::{compute_video_draw_rect, validate_frame_buffer};
+use jhdesk_client::renderer::{
+    compute_video_draw_rect, validate_frame_buffer, BGRA_INPUT_FORMAT, NV12_TO_RGBA_WGSL,
+    OUTPUT_FORMAT,
+};
 use jhdesk_client::store::{SavedHost, UngrabChord};
 use jhdesk_client::ui::{
-    default_keymap, format_ungrab_chord, ClientUiState, SessionStatus, UiAction, UiEffect,
+    default_keymap, format_ungrab_chord, ClientUiState, PointerButtonTracker, SessionEventGate,
+    SessionStatus, UiAction, UiEffect,
 };
 use jhdesk_client::video::{DecodedFrame, PixelFormat};
 use jhdesk_core::keymap::{KeyMapConfig, KeyMapPreset, KoreanToggleTarget};
-use jhdesk_core::protocol::{ControlMessage, DisplayInfo, FitMode, KeyCode};
+use jhdesk_core::protocol::{ControlMessage, DisplayInfo, FitMode, InputEvent, KeyCode, MouseButton};
 
 fn sample_host(host_id: &str, name: &str, address: &str, pin: Option<&str>) -> SavedHost {
     SavedHost {
@@ -400,4 +405,88 @@ fn binary_supports_version_and_check_config_flags() -> Result<(), Box<dyn std::e
     let check_stdout = String::from_utf8_lossy(&check_out.stdout);
     assert!(check_stdout.contains("config ok"));
     Ok(())
+}
+
+#[test]
+fn renderer_uses_srgb_formats_and_nv12_linearization() {
+    assert_eq!(OUTPUT_FORMAT, wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert_eq!(BGRA_INPUT_FORMAT, wgpu::TextureFormat::Bgra8UnormSrgb);
+    assert!(NV12_TO_RGBA_WGSL.contains("fn srgb_to_linear("));
+    assert!(NV12_TO_RGBA_WGSL.contains("return vec4<f32>(srgb_to_linear("));
+}
+
+#[test]
+fn session_event_gate_ignores_stale_disconnect_and_auth_revoked() {
+    let mut gate = SessionEventGate::new();
+    assert_eq!(gate.current(), None);
+    assert!(!gate.is_current(1));
+
+    let session_a = gate.start_session();
+    assert!(gate.is_current(session_a));
+
+    // Replacing Host A with Host B invalidates all late Disconnected / AuthRevoked events from A.
+    let session_b = gate.start_session();
+    assert_ne!(session_a, session_b);
+    assert!(!gate.is_current(session_a));
+    assert!(gate.is_current(session_b));
+
+    // User-initiated Disconnect clears active session before old socket teardown emits Disconnected.
+    gate.clear();
+    assert_eq!(gate.current(), None);
+    assert!(!gate.is_current(session_a));
+    assert!(!gate.is_current(session_b));
+
+    let session_c = gate.start_session();
+    assert!(!gate.is_current(session_a));
+    assert!(!gate.is_current(session_b));
+    assert!(gate.is_current(session_c));
+}
+
+#[test]
+fn pointer_button_tracker_releases_held_buttons_outside_video_rect() {
+    let mut tracker = PointerButtonTracker::new();
+
+    // Press inside video canvas is forwarded and tracked.
+    assert_eq!(
+        tracker.on_button_event(MouseButton::Left, true, true),
+        Some(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        })
+    );
+
+    // Clicking outside the canvas (e.g., toolbar) is neither forwarded nor tracked.
+    assert_eq!(tracker.on_button_event(MouseButton::Right, true, false), None);
+    assert_eq!(tracker.on_button_event(MouseButton::Right, false, false), None);
+
+    // Releasing a button that was pressed inside the canvas MUST forward even outside the rect.
+    assert_eq!(
+        tracker.on_button_event(MouseButton::Left, false, false),
+        Some(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: false,
+        })
+    );
+
+    // Duplicate release is ignored.
+    assert_eq!(tracker.on_button_event(MouseButton::Left, false, false), None);
+
+    // Focus loss / disconnect releases all currently held buttons.
+    let _ = tracker.on_button_event(MouseButton::Left, true, true);
+    let _ = tracker.on_button_event(MouseButton::Middle, true, true);
+    let released = tracker.release_all();
+    assert_eq!(
+        released,
+        vec![
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            },
+            InputEvent::MouseButton {
+                button: MouseButton::Middle,
+                pressed: false,
+            },
+        ]
+    );
+    assert!(tracker.release_all().is_empty());
 }

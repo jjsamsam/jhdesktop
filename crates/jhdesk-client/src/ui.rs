@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use eframe::egui::{
@@ -9,7 +9,8 @@ use eframe::egui::{
 };
 use jhdesk_core::keymap::{KeyMapConfig, KeyMapPreset, KoreanToggleTarget};
 use jhdesk_core::protocol::{
-    ControlMessage, DirEntryInfo, DisplayInfo, FitMode, KeyCode, QualityStats,
+    ControlMessage, DirEntryInfo, DisplayInfo, FitMode, InputEvent, KeyCode, MouseButton,
+    QualityStats,
 };
 
 use crate::files::{TransferDirection, TransferProgress, TransferState};
@@ -272,6 +273,87 @@ pub struct VideoCanvasInfo {
     pub video_size: (u32, u32),
     pub fit_mode: FitMode,
     pub pointer_over_canvas: bool,
+}
+
+/// Tracks the active connection generation so stale async events from prior or cancelled
+/// sessions cannot overwrite a newer session or revoke its credentials.
+#[derive(Debug, Default)]
+pub struct SessionEventGate {
+    next_id: u64,
+    current_id: Option<u64>,
+}
+
+impl SessionEventGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn start_session(&mut self) -> u64 {
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        self.current_id = Some(id);
+        id
+    }
+
+    pub fn clear(&mut self) {
+        self.current_id = None;
+    }
+
+    pub fn current(&self) -> Option<u64> {
+        self.current_id
+    }
+
+    pub fn is_current(&self, session_id: u64) -> bool {
+        self.current_id == Some(session_id)
+    }
+}
+
+/// Tracks pressed remote mouse buttons so releases are always forwarded even if the cursor leaves
+/// the video content rectangle, moves over letterbox bars/toolbar, or exits the window.
+#[derive(Debug, Default)]
+pub struct PointerButtonTracker {
+    pressed: BTreeSet<MouseButton>,
+}
+
+impl PointerButtonTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn on_button_event(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        inside_canvas: bool,
+    ) -> Option<InputEvent> {
+        if pressed {
+            if inside_canvas && self.pressed.insert(button) {
+                return Some(InputEvent::MouseButton {
+                    button,
+                    pressed: true,
+                });
+            }
+            return None;
+        }
+        if self.pressed.remove(&button) {
+            return Some(InputEvent::MouseButton {
+                button,
+                pressed: false,
+            });
+        }
+        None
+    }
+
+    pub fn release_all(&mut self) -> Vec<InputEvent> {
+        let buttons: Vec<MouseButton> = std::mem::take(&mut self.pressed).into_iter().collect();
+        buttons
+            .into_iter()
+            .map(|button| InputEvent::MouseButton {
+                button,
+                pressed: false,
+            })
+            .collect()
+    }
 }
 
 impl ClientUiState {
