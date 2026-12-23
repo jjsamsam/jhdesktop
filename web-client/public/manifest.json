@@ -1,0 +1,19 @@
+{
+  "name": "jhdesk",
+  "short_name": "jhdesk",
+  "description": "Low-latency remote desktop over Tailscale",
+  "display": "standalone",
+  "orientation": "any",
+  "start_url": "/",
+  "scope": "/",
+  "theme_color": "#0f1419",
+  "background_color": "#0f1419",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

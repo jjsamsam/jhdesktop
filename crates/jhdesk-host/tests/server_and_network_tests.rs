@@ -686,6 +686,77 @@ async fn static_asset_content_types_health_and_spa_fallback(
     );
     let root_html = String::from_utf8(to_bytes(root.into_body(), 64 * 1024).await?.to_vec())?;
     assert!(root_html.contains("jhdesk"));
+    assert!(root_html.contains("/manifest.json"));
+
+    let manifest = build_router(Arc::clone(&state))
+        .oneshot(Request::builder().uri("/manifest.json").body(Body::empty())?)
+        .await?;
+    assert_eq!(manifest.status(), StatusCode::OK);
+    assert_eq!(
+        manifest
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/manifest+json; charset=utf-8")
+    );
+    let manifest_json = read_json(manifest.into_body()).await?;
+    assert_eq!(manifest_json["display"].as_str(), Some("standalone"));
+    assert_eq!(manifest_json["start_url"].as_str(), Some("/"));
+
+    let sw = build_router(Arc::clone(&state))
+        .oneshot(Request::builder().uri("/sw.js").body(Body::empty())?)
+        .await?;
+    assert_eq!(sw.status(), StatusCode::OK);
+    assert_eq!(
+        sw.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/javascript; charset=utf-8")
+    );
+
+    let icon = build_router(Arc::clone(&state))
+        .oneshot(Request::builder().uri("/icon.svg").body(Body::empty())?)
+        .await?;
+    assert_eq!(icon.status(), StatusCode::OK);
+    assert_eq!(
+        icon.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml")
+    );
+
+    // Confirm the hashed Vite JS bundle referenced by index.html is actually embedded.
+    let js_path = root_html
+        .split('"')
+        .find(|part| part.starts_with("/assets/") && part.ends_with(".js"))
+        .ok_or("missing bundled /assets/*.js script tag in index.html")?;
+    let js_asset = build_router(Arc::clone(&state))
+        .oneshot(Request::builder().uri(js_path).body(Body::empty())?)
+        .await?;
+    assert_eq!(js_asset.status(), StatusCode::OK);
+    assert_eq!(
+        js_asset
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/javascript; charset=utf-8")
+    );
+
+    let css_path = root_html
+        .split('"')
+        .find(|part| part.starts_with("/assets/") && part.ends_with(".css"))
+        .ok_or("missing bundled /assets/*.css link tag in index.html")?;
+    let css_asset = build_router(Arc::clone(&state))
+        .oneshot(Request::builder().uri(css_path).body(Body::empty())?)
+        .await?;
+    assert_eq!(css_asset.status(), StatusCode::OK);
+    assert_eq!(
+        css_asset
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/css; charset=utf-8")
+    );
 
     let spa = build_router(Arc::clone(&state))
         .oneshot(
