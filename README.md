@@ -1,75 +1,77 @@
 # jhdesk
 
-개인용 맥(macOS)에 아이폰(iOS), 안드로이드(Android), Windows PC, 또는 다른 Mac에서 **Tailscale** 사설망을 통해 빠르고 안정적으로 원격 접속하기 위한 Rust 기반 원격 데스크톱 프로젝트입니다.
+**English** | [한국어](README.ko.md)
 
-## 주요 기능
+A personal, Rust-first remote desktop system for fast and reliable remote access to your own macOS machine from iPhone (iOS), Android, Windows PC, or another Mac over **Tailscale**.
 
-- **macOS 호스트 (`jhdesk-host`)**: Apple Silicon(macOS 14+) 하드웨어 가속 캡처/인코딩(`ScreenCaptureKit` + `VideoToolbox` H.264/HEVC), `CGEvent` 입력 주입, 양방향 클립보드 연동, 양방향 파일 교환, 멀티 모니터 전환, 네트워크 적응형 화질·프레임 조절, 절전 방지 및 디스플레이 깨우기, 메뉴바(트레이) 페어링 UI
-- **네이티브 데스크톱 클라이언트 (`jhdesk-client`)**: Windows 10/11(x64) · macOS(Apple Silicon)용 Rust 네이티브 앱 (`eframe`/`egui` + `wgpu` GPU 렌더링, `VideoToolbox` / `Media Foundation` / `OpenH264` 디코딩, `WH_KEYBOARD_LL` / `CGEventTap` OS 키보드 가로채기, Mac↔Windows 키 매핑 프리셋·개별 재매핑·한/영 전환 매핑, 다중 호스트 관리, Keychain/Credential Manager 자격 증명 저장, 드래그앤드롭 파일 전송, 자동 클립보드 연동)
-- **모바일 웹 클라이언트 (`web-client`, PWA)**: 별도 앱 설치나 유료 Apple 개발자 계정 없이 `jhdesk-host`가 직접 서빙하는 HTTPS PWA (가상 트랙패드 모드 / 직접 터치 + 핀치 줌, 접이식 단축키 바 + 토글 수식키, 클립보드 버튼, 원격 파일 탐색·업로드/다운로드)
-- **보안**: Tailscale WireGuard 터널 위에서 앱 계층 TLS/DTLS 암호화, 6자리 일회용 페어링 코드(5분 만료·5회 실패 잠금), 기기별 해지 가능한 토큰 인증, LAN/IP 직접 접속 시 SHA-256 인증서 지문 고정
+## Features
+
+- **macOS Host (`jhdesk-host`)**: Hardware-accelerated capture and encoding on Apple Silicon (macOS 14+, `ScreenCaptureKit` + `VideoToolbox` H.264/HEVC), `CGEvent` input injection, bidirectional clipboard sync, bidirectional file exchange, multi-monitor switching, adaptive bitrate/FPS tuning, idle sleep prevention & display wake, and a native menu-bar tray UI.
+- **Native Desktop Client (`jhdesk-client`)**: Rust native app for Windows 10/11 (x64) and macOS (Apple Silicon) powered by `eframe`/`egui` + `wgpu` GPU rendering, `VideoToolbox` / `Media Foundation` / `OpenH264` decoding, OS-level keyboard interception (`WH_KEYBOARD_LL` / `CGEventTap`), configurable Mac↔Windows modifier & Korean/English (`한/영`) key mapping, multi-host management, OS credential storage (Keychain / Windows Credential Manager), drag-and-drop file transfer, and automatic clipboard sync.
+- **Mobile Web Client (`web-client`, PWA)**: HTTPS Progressive Web App served directly by `jhdesk-host`—works on iOS Safari and Android Chrome with no App Store or paid Apple Developer account required. Includes Virtual Trackpad mode, Direct Touch + pinch-zoom mode, a collapsible shortcut bar with sticky modifiers, explicit clipboard paste/pull actions, and remote file browsing/upload/download.
+- **Security**: App-layer TLS/DTLS encryption on top of Tailscale WireGuard, one-time 6-digit pairing codes (5-minute TTL, 5-attempt lockout), per-device revocable bearer tokens, and constant-time SHA-256 TLS certificate fingerprint pinning for direct IP / LAN connections.
 
 ---
 
-## 사전 준비 사항
+## Prerequisites
 
-### 1. 공통 (개발/빌드 도구)
+### 1. Common Tools
 - **Rust** (`cargo`, `rustc` 1.93+)
-- **Node.js & npm** (모바일 PWA `web-client` 빌드 시 필요 — 이미 빌드된 에셋이 `crates/jhdesk-host/assets/`에 포함되어 있어 수정하지 않으면 생략 가능)
-- **Tailscale** (접속받는 맥과 접속하는 모든 기기에 설치 및 동일 tailnet 로그인)
+- **Node.js & npm** (only needed if modifying `web-client`; pre-built PWA assets are already embedded in `crates/jhdesk-host/assets/`)
+- **Tailscale** installed and signed into the same tailnet on both the host Mac and client devices
 
-### 2. Tailscale HTTPS 설정 (모바일 PWA 접속에 필수)
-iOS Safari 및 Android Chrome에서 WebRTC·클립보드·PWA 홈 화면 설치가 동작하려면 유효한 HTTPS가 필요합니다.
-1. [Tailscale Admin Console](https://login.tailscale.com/admin/dns) → **DNS** 메뉴로 이동합니다.
-2. **MagicDNS**를 활성화합니다.
-3. **HTTPS Certificates**를 활성화합니다.
-4. 맥에서 `tailscale status`가 정상 연결된 상태이면, `jhdesk-host`가 자동으로 `tailscale cert`를 호출해 `*.ts.net` TLS 인증서를 발급·갱신합니다.
+### 2. Tailscale HTTPS Setup (Required for Mobile PWA)
+iOS Safari and Android Chrome require a valid HTTPS Secure Context for WebRTC, Clipboard API, and Home Screen PWA installation.
+1. Open the [Tailscale Admin Console](https://login.tailscale.com/admin/dns) → **DNS**.
+2. Enable **MagicDNS**.
+3. Enable **HTTPS Certificates**.
+4. When `tailscale status` is connected on your Mac, `jhdesk-host` automatically runs `tailscale cert` to provision and renew TLS certificates for `*.ts.net`.
 
-### 3. macOS 권한 허용 (호스트 맥)
-`jhdesk-host` 최초 실행 시 macOS **시스템 설정 → 개인정보 보호 및 보안**에서 아래 두 권한을 허용해야 합니다.
-- **화면 기록 (Screen Recording)**: 원격 화면 캡처
-- **손쉬운 사용 (Accessibility)**: 원격 마우스·키보드 입력 주입
+### 3. macOS Permissions (Host Mac)
+On first launch of `jhdesk-host`, grant the following permissions under **System Settings → Privacy & Security**:
+- **Screen Recording**: Required for remote screen capture
+- **Accessibility**: Required for remote mouse and keyboard input injection
 
-> **참고 (v1 범위):** 로그인된 사용자 세션에서 동작하며 물리 모니터가 연결된 환경을 전제로 합니다. 재부팅 직후(FileVault 잠금 해제 전) 로그인 화면 원격 해제, 원격 오디오 전달, 화면 가리기는 다음 단계 확장 항목입니다.
+> **Note (v1 scope):** `jhdesk-host` runs in a logged-in user session with a physical monitor connected. Pre-login / FileVault remote unlock, remote audio streaming, and physical screen blanking (privacy mode) are planned for a later phase.
 
 ---
 
-## 빌드 방법
+## Building
 
-### 모바일 PWA 빌드 (`web-client` 수정 시)
+### Build Mobile PWA (when editing `web-client`)
 ```bash
 npm --prefix web-client install
 npm --prefix web-client run build
 ```
-빌드 결과물은 자동으로 `crates/jhdesk-host/assets/`에 출력되어 `jhdesk-host` 바이너리에 내장됩니다.
+Build output is written directly to `crates/jhdesk-host/assets/` and embedded into the `jhdesk-host` binary.
 
-### macOS에서 호스트 + 클라이언트 빌드
+### Build Host + Client on macOS (Apple Silicon)
 ```bash
 cargo build --release --workspace
 ```
-- 호스트 바이너리: `target/release/jhdesk-host`
-- 클라이언트 바이너리: `target/release/jhdesk-client`
+- Host binary: `target/release/jhdesk-host`
+- Client binary: `target/release/jhdesk-client`
 
-### Windows (x64)에서 데스크톱 클라이언트 빌드
+### Build Desktop Client on Windows (x64)
 ```powershell
 cargo build --release -p jhdesk-client
 ```
-- 클라이언트 바이너리: `target\release\jhdesk-client.exe`
+- Client binary: `target\release\jhdesk-client.exe`
 
 ---
 
-## 사용 방법
+## Usage
 
-### 1. macOS 호스트 실행 (`jhdesk-host`)
+### 1. Run the macOS Host (`jhdesk-host`)
 ```bash
 cargo run --release -p jhdesk-host
 ```
-실행하면 macOS 상단 메뉴바에 `jhdesk` 아이콘이 표시됩니다.
-- 기본 HTTPS 포트: `8443` (`https://<내-맥>.<tailnet>.ts.net:8443`)
-- 메뉴바에서 **페어링 코드 생성 (6자리 + QR)**을 선택하면 5분간 유효한 6자리 코드와 QR이 생성됩니다.
-- 메뉴바에서 등록된 기기 해지, **전원 연결 시 시스템 절전 방지**, **로그인 시 자동 시작**, 권한 상태를 관리할 수 있습니다.
+A `jhdesk` icon appears in the macOS menu bar.
+- Default HTTPS port: `8443` (`https://<your-mac>.<tailnet>.ts.net:8443`)
+- Open the menu bar icon and select **Generate Pairing Code (6-digit + QR)** to issue a 5-minute pairing challenge.
+- From the menu bar you can also revoke paired devices, toggle **Prevent Idle System Sleep on AC**, toggle **Launch at Login**, and inspect macOS permission status.
 
-**호스트 CLI 옵션:**
+**Host CLI options:**
 ```bash
 jhdesk-host \
   --port 8443 \
@@ -77,37 +79,37 @@ jhdesk-host \
   --data-dir ~/Library/Application\ Support/jhdesk \
   --browse-root ~
 ```
-- `--headless-test`: 메뉴바 GUI 없이 테스트용 합성 캡처/입력으로 서버만 실행
+- `--headless-test`: Run the HTTPS/WebRTC server without the macOS menu bar GUI using synthetic capture/input (useful for automated or headless testing).
 
 ---
 
-### 2. Windows / macOS 네이티브 클라이언트로 접속 (`jhdesk-client`)
+### 2. Connect with the Native Desktop Client (`jhdesk-client`)
 ```bash
 cargo run --release -p jhdesk-client
 ```
 
-1. **호스트 추가**:
-   - Tailscale 도메인(`<내-맥>.<tailnet>.ts.net`, 포트 `8443`) 또는 직접 IP(`100.x.y.z` / 로컬 LAN IP)를 입력합니다.
-   - 자체 서명 인증서를 쓰는 직접 IP 접속 시, 최초 1회 호스트 SHA-256 인증서 지문을 확인·고정합니다.
-2. **최초 1회 페어링**:
-   - 호스트 메뉴바에서 생성한 **6자리 페어링 코드**를 입력합니다.
-   - 인증에 성공하면 토큰이 OS 보안 저장소(macOS Keychain / Windows Credential Manager)에 저장되며, 이후에는 클릭 한 번으로 바로 접속합니다.
-3. **키보드 가로채기 & Mac↔Windows 키 매핑**:
-   - 상단 자동 숨김 호버 툴바에서 **키 매핑 설정**을 열어 아래 프리셋 중 선택하거나 개별 수식키를 직접 바꿀 수 있습니다.
-     - **Windows 손버릇 모드 (`WindowsHabit`)**: `Ctrl → Cmd`, `Alt → Option`, `Win → Ctrl`
-     - **키보드 위치 모드 (`PhysicalPosition`)**: `Win → Cmd`, `Alt → Option`, `Ctrl → Ctrl`
-     - **한/영 전환 키 매핑**: Windows `Right Alt(한/영)` → macOS `Ctrl+Space` / `CapsLock` / `DirectHangul` 선택 가능
-   - **키보드 가로채기 탈출 조합키 (로컬 OS로 복귀)**:
-     - Windows 기본값: `Ctrl + Alt + Pause`
-     - macOS 기본값: `Ctrl + Option + Escape`
-     - 상단 호버 바 버튼으로도 언제든 해제할 수 있으며, 해제·창 포커스 이탈·연결 종료 시 눌린 키가 자동으로 모두 풀립니다.
-   - *(macOS 클라이언트에서 `Cmd+Tab`/`Cmd+Q` 등 시스템 단축키까지 가로채려면 클라이언트 앱에도 **손쉬운 사용** 권한이 필요합니다. 권한이 없어도 일반 타이핑은 안전 폴백 모드로 동작합니다.)*
-4. **클립보드 & 파일 교환**:
-   - 텍스트 클립보드(최대 10 MiB)는 양방향 자동 동기화됩니다.
-   - 원격 화면 창으로 로컬 파일을 **드래그앤드롭**하면 바로 업로드되며, 상단 툴바의 **파일** 서랍에서 원격 맥 폴더를 탐색해 다운로드할 수 있습니다.
-   - 기본 수신 폴더: `~/Downloads/jhdesk`
+1. **Add a Host**:
+   - Enter your Mac's Tailscale domain (`<your-mac>.<tailnet>.ts.net`, port `8443`) or a direct IP (`100.x.y.z` / local LAN IP).
+   - For direct IP connections using a self-signed certificate, verify and pin the host's SHA-256 certificate fingerprint once.
+2. **One-Time Pairing**:
+   - Enter the **6-digit pairing code** shown in the host's menu bar.
+   - Once paired, the device token is stored in your OS credential store (macOS Keychain / Windows Credential Manager) for one-click reconnection.
+3. **OS Keyboard Capture & Mac↔Windows Key Mapping**:
+   - Open **Key Mapping** from the auto-hide top hover toolbar to pick a preset or customize individual modifiers:
+     - **Windows Habit Mode (`WindowsHabit`)**: `Ctrl → Cmd`, `Alt → Option`, `Win → Ctrl`
+     - **Physical Position Mode (`PhysicalPosition`)**: `Win → Cmd`, `Alt → Option`, `Ctrl → Ctrl`
+     - **Korean/English (`한/영`) Toggle**: Map Windows `Right Alt (Hangul)` to macOS `Ctrl+Space`, `CapsLock`, or `DirectHangul`.
+   - **Ungrab Escape Chord (return keyboard focus to local OS)**:
+     - Windows default: `Ctrl + Alt + Pause`
+     - macOS default: `Ctrl + Option + Escape`
+     - You can also toggle capture from the top hover toolbar; ungrabbing, window focus loss, or disconnecting automatically releases all held keys and buttons.
+   - *(On macOS clients, intercepting system shortcuts like `Cmd+Tab`/`Cmd+Q` also requires granting **Accessibility** permission to `jhdesk-client`. Without it, regular typing still works via safe fallback forwarding.)*
+4. **Clipboard & File Exchange**:
+   - UTF-8 text clipboard (up to 10 MiB) syncs automatically in both directions with echo-loop prevention.
+   - **Drag and drop** local files onto the remote canvas to upload them, or open the **Files** drawer in the top toolbar to browse and download files from the remote Mac.
+   - Default download directory: `~/Downloads/jhdesk`
 
-**클라이언트 CLI 확인 플래그:**
+**Client CLI inspection flags:**
 ```bash
 jhdesk-client --version
 jhdesk-client --check-config
@@ -115,62 +117,62 @@ jhdesk-client --check-config
 
 ---
 
-### 3. iPhone / Android 모바일로 접속 (PWA)
-1. 폰에서 Tailscale 연결을 켠 뒤 Safari(iOS) 또는 Chrome(Android)으로 호스트의 Tailscale HTTPS 주소를 엽니다.
+### 3. Connect from iPhone / Android (Mobile PWA)
+1. Enable Tailscale on your phone and open your host's Tailscale HTTPS URL in Safari (iOS) or Chrome (Android):
    ```text
-   https://<내-맥>.<tailnet>.ts.net:8443
+   https://<your-mac>.<tailnet>.ts.net:8443
    ```
-   *(또는 호스트 메뉴바가 생성한 QR 코드를 스캔합니다.)*
-2. **홈 화면에 추가**:
-   - **iOS Safari**: 하단 공유 버튼 → **홈 화면에 추가** → **추가**
-   - **Android Chrome**: 우상단 메뉴 → **홈 화면에 추가 / 앱 설치**
-3. **홈 화면에 추가된 앱을 실행해 페어링 완료**:
-   - iOS는 Safari와 홈 화면 PWA의 저장소가 분리되어 있으므로, **홈 화면 아이콘으로 연 앱 안에서** 호스트의 6자리 페어링 코드를 1회 입력해 등록합니다. 이후부터는 앱을 열면 원탭으로 바로 연결됩니다.
-4. **모바일 조작 팁**:
-   - **가상 트랙패드 모드 (기본)**: 한 손가락 드래그(커서 이동), 한 손가락 탭(좌클릭), 두 손가락 탭(우클릭), 두 손가락 드래그(스크롤), 더블탭 후 드래그.
-   - **직접 터치 모드**: 탭 위치 직접 클릭 + 두 손가락 핀치 줌·팬.
-   - **접이식 단축키 바**: 토글형 `Cmd`/`Option`/`Ctrl`/`Shift`, `Esc`, `Tab`, 방향키, `한/영`, OS 키보드 토글, **원격에 붙여넣기 / 원격 클립보드 가져오기**, 파일 업로드·다운로드 서랍, 모니터 전환, 화면 맞춤(`Fit`/`1:1`/`Fill`).
+   *(Or scan the QR code displayed in the host menu bar.)*
+2. **Add to Home Screen**:
+   - **iOS Safari**: Tap the Share button → **Add to Home Screen** → **Add**
+   - **Android Chrome**: Tap the menu (`⋮`) → **Add to Home screen / Install app**
+3. **Complete Pairing Inside the Installed PWA**:
+   - On iOS, Home Screen PWA storage is isolated from Safari. Launch the installed **Home Screen icon** and enter the host's 6-digit pairing code once there; future launches connect in a single tap.
+4. **Mobile Controls**:
+   - **Virtual Trackpad Mode (default)**: 1-finger drag moves cursor, 1-finger tap left-clicks, 2-finger tap right-clicks, 2-finger drag scrolls, double-tap-and-hold drags.
+   - **Direct Touch Mode**: Tap directly clicks at coordinates + 2-finger pinch-zoom and pan.
+   - **Collapsible Shortcut Bar**: Sticky `Cmd`/`Option`/`Ctrl`/`Shift` toggles, `Esc`, `Tab`, arrows, `한/영`, OS keyboard toggle, **Paste to Remote / Pull Remote Clipboard** buttons, file upload/download drawer, monitor switcher, and display fit (`Fit` / `1:1` / `Fill`).
 
 ---
 
-## 데이터 저장 위치
+## Data & Config Locations
 
-- **호스트 (macOS)**:
-  - 설정·등록 기기·인증서: `~/Library/Application Support/jhdesk/` (`config.json`, `devices.json`, `certs/`)
-  - 기본 파일 수신 폴더: `~/Downloads/jhdesk/`
-- **클라이언트 (macOS / Windows)**:
-  - 호스트 목록·키 매핑 설정: `jhdesk-client --check-config` 출력 경로 확인
-  - 인증 토큰: OS 보안 저장소 (macOS Keychain / Windows Credential Manager, 서비스명 `jhdesk-client`)
-  - 기본 파일 수신 폴더: `~/Downloads/jhdesk/`
+- **Host (macOS)**:
+  - Config, paired devices, and TLS certs: `~/Library/Application Support/jhdesk/` (`config.json`, `devices.json`, `certs/`)
+  - Default receive folder: `~/Downloads/jhdesk/`
+- **Client (macOS / Windows)**:
+  - Saved hosts and key-mapping profiles: run `jhdesk-client --check-config` to print the exact store path
+  - Device tokens: OS credential store (macOS Keychain / Windows Credential Manager, service `jhdesk-client`)
+  - Default receive folder: `~/Downloads/jhdesk/`
 
 ---
 
-## 프로젝트 구조
+## Repository Layout
 
 ```text
 jhdesk/
 ├── crates/
-│   ├── jhdesk-core/     # 공통 프로토콜, 페어링/인증, 키 매핑, 키 고정 방지, 클립보드, 파일 전송 (#![forbid(unsafe_code)])
-│   ├── jhdesk-host/     # macOS 호스트 데몬, Tailscale HTTPS/WebRTC 서버, 메뉴바 UI, 임베드된 PWA 에셋
-│   └── jhdesk-client/   # Windows x64 / macOS arm64 네이티브 데스크톱 클라이언트 (egui + wgpu)
-├── web-client/          # TypeScript + Vite 모바일 PWA 소스
-├── docs/superpowers/    # 설계 문서(specs/) 및 구현 계획(plans/)
-└── .github/workflows/   # macOS arm64, Windows x64, web-client CI
+│   ├── jhdesk-core/     # Shared protocol, pairing/auth, key mapping, stuck-key guard, clipboard, file transfer (#![forbid(unsafe_code)])
+│   ├── jhdesk-host/     # macOS host daemon, Tailscale HTTPS/WebRTC server, menu-bar UI, embedded PWA assets
+│   └── jhdesk-client/   # Windows x64 / macOS arm64 native desktop client (egui + wgpu)
+├── web-client/          # TypeScript + Vite mobile PWA source
+├── docs/superpowers/    # Design spec (specs/) and implementation plans (plans/)
+└── .github/workflows/   # macOS arm64, Windows x64, and web-client CI
 ```
 
 ---
 
-## 테스트 및 검증
+## Testing & Verification
 
 ```bash
-# Rust 컴파일 및 린트 검사 (경고 0개)
+# Rust check & clippy (zero warnings enforced)
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Rust 전체 테스트
+# Full Rust workspace test suite
 cargo test --workspace
 
-# 모바일 PWA 타입 체크 및 단위 테스트
+# Mobile PWA typecheck & unit tests
 npm --prefix web-client run typecheck
 npm --prefix web-client test -- --run
 ```
